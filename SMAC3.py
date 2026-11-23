@@ -7,6 +7,7 @@ The old experimental SLURM cluster launcher is archived in legacy/.
 from __future__ import annotations
 
 import argparse
+import shlex
 from functools import partial
 import json
 import math
@@ -670,7 +671,12 @@ def objective(cfg: Dict[str, Any], seed: int, budget: float, data_arg: Dict[str,
         tapered_edge_p1_eq_p2=args.tapered_edge_p1_eq_p2,
         share_zone_composition=getattr(args, "share_zone_composition", False))
     try:
-        obm.run_mcfost(fidelity,par_path, trial_dir, args.puffed_up_rim, cfg, alma_spec=(data_arg["alma"]["image_spec"] if "alma" in fidelity["products"] else None))
+        # Older driver namespaces may predate the optional Phantom argument.
+        obm.run_mcfost(
+            fidelity, par_path, trial_dir, args.puffed_up_rim,
+            getattr(args, "phantom", None), cfg,
+            extra_args=getattr(args, "mcfost_args", None),
+            alma_spec=(data_arg["alma"]["image_spec"] if "alma" in fidelity["products"] else None))
     except Exception as error:
         # Trial failed; return a high loss
         failure = {
@@ -833,7 +839,9 @@ def final_model(cfg, seed, budget, *, fidelity_result, par_path, results_dir,
     """Module-level target so pynisher can serialize it with spawn."""
     model_cfg = prepare_model_config(incumbent, args.puffed_up_rim)
     obm.run_mcfost(
-        fidelity_result, par_path, results_dir, args.puffed_up_rim, model_cfg,
+        fidelity_result, par_path, results_dir, args.puffed_up_rim,
+        getattr(args, "phantom", None), model_cfg,
+        extra_args=getattr(args, "mcfost_args", None),
         alma_spec=(data_arg["alma"]["image_spec"]
                    if "alma" in fidelity_result["products"] else None))
     args.plot_intermediate = True
@@ -841,6 +849,7 @@ def final_model(cfg, seed, budget, *, fidelity_result, par_path, results_dir,
 
 
 def main():
+    from lib.obriy_json import json_default
     from lib.obriy_trial_timeout import (
         positive_seconds, timeout_cost, TrialTimeoutRunner,
         TimeoutAwareEncoder, TimeoutAwareHyperband,
@@ -874,6 +883,10 @@ def main():
     #               metavar=("FRACTION", "RADIAL", "QUADRANT"), help="Deprecated: ignored; PDI uses raw squared differences")
     p.add_argument("--pdi-radial-bin-mas", type=float, default=25.0, help="Non-overlapping PDI radial bins [mas]")
     p.add_argument("--initial-design-seed", type=int, default=None, help="Seed for the initial design")
+    p.add_argument("--phantom", type=str, default=None, help="Path to phantom file for MCFOST")
+    p.add_argument("--mcfost-args", type=shlex.split, default=[], metavar="OPTIONS",
+                   help="Extra options appended to every MCFOST command, including the final model. "
+                        "Use --mcfost-args='-option value -flag'; quote paths containing spaces inside the value.")
     args = p.parse_args()
     if args.timeout_cost is not None and args.trial_walltime_limit is None:
         p.error("--timeout-cost requires --trial-walltime-limit.")
@@ -883,6 +896,8 @@ def main():
     # (WORK_ROOT / "dask-tmp").mkdir(parents=True, exist_ok=True)
 
     print(f"[main] Working root: {WORK_ROOT}")
+    if args.mcfost_args:
+        print(f"[main] Extra MCFOST arguments: {shlex.join(args.mcfost_args)}")
 
 
     fidelity_path = Path(args.fidelity_config) if args.fidelity_config else WORK_ROOT / "fidelity.txt"
@@ -948,8 +963,8 @@ def main():
 
     initial_design = SobolInitialDesign(
         scenario,
-        n_configs=256,
-        max_ratio=0.30,   # Allows 256 within a 1,000-trial run.
+        n_configs=1024,
+        max_ratio=0.40,   # Allows 256 within a 1,000-trial run.
         seed=args.initial_design_seed,         # Initial-design seed, separate from optimiser seed.
     )
     
@@ -1001,7 +1016,7 @@ def main():
     # Start clean before writing the new incumbent or any simulation inputs.
     results_dir = prepare_final_results_dir(WORK_ROOT)
     with open(results_dir / "incumbent.json", "w") as f:
-        json.dump(dict(incumbent) if hasattr(incumbent, "get_dictionary") else dict(incumbent), f, indent=2)
+        json.dump(dict(incumbent), f, indent=2, default=json_default)
 
     # Convert cfg (ConfigSpace.Configuration) to dict
     if hasattr(incumbent, "get_dictionary"):
