@@ -6,6 +6,7 @@ from surrogate training. Neither policy treats an unfinished trial as a fit.
 """
 from __future__ import annotations
 
+
 import argparse
 import json
 import math
@@ -18,6 +19,8 @@ from smac.runhistory.dataclasses import InstanceSeedBudgetKey, TrialKey
 from smac.runhistory.encoder.log_scaled_encoder import RunHistoryLogScaledEncoder
 from smac.runhistory.errors import NotEvaluatedError
 from smac.runner.target_function_runner import TargetFunctionRunner
+
+from lib.obriy_json import json_default
 
 UNSCORED_TIMEOUT_COST = 1e99  # SMAC bookkeeping only, never a training target.
 
@@ -47,7 +50,7 @@ def timeout_cost(value: str) -> float | None:
 def write_trial_status(trial_dir: Path, record: dict) -> None:
     """Publish a complete record, even when several Dask workers finish at once."""
     temporary = trial_dir / "trial_status.json.tmp"
-    temporary.write_text(json.dumps(record, indent=2, allow_nan=False) + "\n")
+    temporary.write_text(json.dumps(record, indent=2, allow_nan=False, default=json_default) + "\n")
     temporary.replace(trial_dir / "trial_status.json")
 
 
