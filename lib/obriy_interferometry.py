@@ -476,8 +476,56 @@ def _float64_wavelengths(container):
     return result
 
 
+def load_image_flux_normalization(simulation_dir, wavelengths, background_wavelength=None):
+    """Read intrinsic image fluxes in Jy for a secondary fixed at 1.65 microns.
+
+    An optional background reference uses linear F_nu interpolation in wavelength,
+    matching Distroi's treatment of a set of images. No SED file is read.
+    """
+    samples = {}
+
+    def read_flux(wavelength):
+        wavelength = float(wavelength)
+        if wavelength not in samples:
+            path = Path(simulation_dir) / f"data_{wavelength}" / "RT.fits.gz"
+            model_image = distroi.read_image_mcfost(str(path))
+            if not np.isclose(model_image.wavelength, wavelength, rtol=1e-6, atol=0):
+                raise ValueError(f"Image wavelength does not match {wavelength} microns: {path}")
+            flux = float(model_image.ftot)
+            if not np.isfinite(flux) or flux <= 0:
+                raise ValueError(f"Integrated model image flux must be finite and positive: {path}")
+            samples[wavelength] = flux
+        return samples[wavelength]
+
+    reference_flux = read_flux(1.65)
+    normalization = {
+        "source": "image_integrated_flux",
+        "reference_wavelength_micron": 1.65,
+        "reference_image": str(Path(simulation_dir) / "data_1.65" / "RT.fits.gz"),
+        "reference_flux_jy": reference_flux,
+        "secondary_fraction": 0.039,
+        "secondary_temperature_k": 4000.0,
+        "secondary_reference_flux_jy": reference_flux * 0.039 / (1 - 0.039),
+    }
+    if background_wavelength is not None:
+        reference = float(background_wavelength)
+        waves = np.sort(np.unique(np.asarray(wavelengths, dtype=float)))
+        if not np.isfinite(reference) or not waves[0] <= reference <= waves[-1]:
+            raise ValueError("Background reference wavelength must lie within the model image grid.")
+        upper = int(np.searchsorted(waves, reference))
+        if waves[upper] == reference:
+            flux = read_flux(reference)
+        else:
+            bracket = waves[upper - 1:upper + 1]
+            flux = float(np.interp(reference, bracket, [read_flux(w) for w in bracket]))
+        normalization.update(background_reference_wavelength_micron=reference,
+                             background_reference_flux_jy=flux)
+    return normalization
+
+
 def plot_secondary_comparison(container_data, img_ffts, img_sed, fig_dir,
-                              vistype, extra_title, log_plotv, ebminv, reddening_law):
+                              vistype, extra_title, log_plotv, ebminv, reddening_law,
+                              image_normalization=None):
     """Additional comparison using the existing visibility plotting style."""
     from lib.obriy_sed import redden_flux
     data = _float64_wavelengths(container_data)
@@ -487,7 +535,8 @@ def plot_secondary_comparison(container_data, img_ffts, img_sed, fig_dir,
                                   / "utils" / "ISMreddening_law_Cardelli1989.dat")
         baseline.v = redden_flux(baseline.v_wave, baseline.v, law, ebminv)
     secondary = calc_observables_with_secondary(
-        data, img_ffts, img_sed, ebminv=ebminv, reddening_law=reddening_law)
+        data, img_ffts, img_sed, ebminv=ebminv, reddening_law=reddening_law,
+        image_normalization=image_normalization)
     _, reduced, _, _ = oi_container_chi2(data, secondary, vistype=vistype)
     output = str(Path(fig_dir) / "secondary_comparison") if fig_dir is not None else None
     oi_container_plot_data_vs_model(
@@ -499,8 +548,8 @@ def plot_secondary_comparison(container_data, img_ffts, img_sed, fig_dir,
 
 def calc_observables_with_secondary(container_data, img_ffts, img_sed,
                                     background_fraction=None, background_wavelength=None,
-                                    ebminv=0.0, reddening_law=None):
-    """Add the accretion disc with the same intrinsic normalisation as the SED.
+                                    ebminv=0.0, reddening_law=None, image_normalization=None):
+    """Add the accretion disc using an intrinsic SED or image-flux normalisation.
 
     Its 3.9% fraction at 1.65 micron excludes optional overresolved emission.
     Distroi requires component fractions of the final total at a shared reference;
@@ -511,26 +560,39 @@ def calc_observables_with_secondary(container_data, img_ffts, img_sed,
     if not np.isfinite(ebminv) or ebminv < 0:
         raise ValueError("Foreground E(B-V) must be finite and non-negative.")
 
-    if img_sed is None:
-        raise ValueError("The unmodified MCFOST SED is required to normalise the secondary.")
-    reference = 1.65 if background_fraction is None else background_wavelength
-
-    if reference is None or not np.isfinite(reference) or reference <= 0:
-        raise ValueError("A positive background reference wavelength is required.")
-
-    waves = np.asarray(img_sed.wavelengths)
-    if not waves.min() <= 1.65 <= waves.max():
-        raise ValueError("The MCFOST SED must cover 1.65 micron.")
-
-    # Reuse the photometric lambda*F_lambda interpolation and blackbody exactly.
-    order = np.argsort(waves)
-    lam_flam = waves * np.asarray(img_sed.flam)
-    query = np.unique(np.append(waves, reference))
-    base = np.interp(query, waves[order], lam_flam[order])
-    _, component = add_blackbody_component(query, base)
-    frequency = constants.SPEED_OF_LIGHT / (reference * constants.MICRON2M)
-    secondary_jy = np.interp(reference, query, component) * 1e23 / frequency
-    base_jy = float(img_sed.get_flux(x=frequency, flux_form="fnu"))
+    if image_normalization is not None:
+        if img_sed is not None:
+            raise ValueError("Choose either SED or image-flux normalisation, not both.")
+        # Use a reference inside this instrument's image grid. The secondary's
+        # absolute flux remains tied to the same H-band image for every instrument.
+        reference = float(img_ffts[0].wavelength)
+        base_jy = float(img_ffts[0].ftot)
+        frequency = constants.SPEED_OF_LIGHT / (reference * constants.MICRON2M)
+        h_frequency = constants.SPEED_OF_LIGHT / (1.65 * constants.MICRON2M)
+        secondary_h_jy = float(image_normalization["reference_flux_jy"]) * 0.039 / (1 - 0.039)
+        if not np.isfinite(secondary_h_jy) or secondary_h_jy <= 0:
+            raise ValueError("The reference image flux must be finite and positive.")
+        blackbody = distroi.BlackBodySpecDep(temp=4000.0)
+        secondary_jy = float(blackbody.flux_from_ref(
+            x=frequency, x_ref=h_frequency, ref_flux=secondary_h_jy, flux_form="fnu"))
+    else:
+        if img_sed is None:
+            raise ValueError("An intrinsic SED or image-flux normalisation is required for the secondary.")
+        reference = 1.65 if background_fraction is None else background_wavelength
+        if reference is None or not np.isfinite(reference) or reference <= 0:
+            raise ValueError("A positive background reference wavelength is required.")
+        waves = np.asarray(img_sed.wavelengths)
+        if not waves.min() <= 1.65 <= waves.max():
+            raise ValueError("The MCFOST SED must cover 1.65 micron.")
+        # Preserve the photometric lambda*F_lambda interpolation and blackbody.
+        order = np.argsort(waves)
+        lam_flam = waves * np.asarray(img_sed.flam)
+        query = np.unique(np.append(waves, reference))
+        base = np.interp(query, waves[order], lam_flam[order])
+        _, component = add_blackbody_component(query, base)
+        frequency = constants.SPEED_OF_LIGHT / (reference * constants.MICRON2M)
+        secondary_jy = np.interp(reference, query, component) * 1e23 / frequency
+        base_jy = float(img_sed.get_flux(x=frequency, flux_form="fnu"))
 
     if not np.isfinite(base_jy) or base_jy <= 0:
         raise ValueError("The reference MCFOST flux must be finite and positive.")
@@ -546,7 +608,24 @@ def calc_observables_with_secondary(container_data, img_ffts, img_sed,
             raise ValueError("Background fraction must be finite and in [0, 1).")
         # B/(M+S+B)=fraction; S remains fixed as B varies.
         components.insert(0, distroi.Overresolved(sp_dep=distroi.FlatSpecDep(flux_form="flam")))
-        fractions = [fraction, (1 - fraction) * fractions[0]]
+        if image_normalization is None:
+            fractions = [fraction, (1 - fraction) * fractions[0]]
+        else:
+            if background_wavelength is None or not np.isfinite(background_wavelength) or background_wavelength <= 0:
+                raise ValueError("A positive background reference wavelength is required.")
+            if background_wavelength != image_normalization.get("background_reference_wavelength_micron"):
+                raise ValueError("Background wavelength does not match the image-flux normalisation.")
+            background_frequency = constants.SPEED_OF_LIGHT / (background_wavelength * constants.MICRON2M)
+            secondary_at_background = float(blackbody.flux_from_ref(
+                x=background_frequency, x_ref=h_frequency, ref_flux=secondary_h_jy, flux_form="fnu"))
+            # Preserve the absolute background flux when moving its fractional
+            # reference from the fitted wavelength to this instrument's image.
+            background_jy = fraction / (1 - fraction) * (
+                image_normalization["background_reference_flux_jy"] + secondary_at_background)
+            background_here = float(components[0].sp_dep.flux_from_ref(
+                x=frequency, x_ref=background_frequency, ref_flux=background_jy, flux_form="fnu"))
+            total_here = base_jy + secondary_jy + background_here
+            fractions = [background_here / total_here, secondary_jy / total_here]
 
     resulting=distroi.oi_container_calc_image_fft_observables(
         _float64_wavelengths(container_data), img_ffts, img_sed=img_sed, geom_comps=components,
@@ -564,7 +643,8 @@ def calc_observables_with_secondary(container_data, img_ffts, img_sed,
 
 
 def chi2_for_optimisation_overresolved(frac, ref_wavelength, container_data, img_ffts, img_sed=None,
-                                      vistype="vis2", ebminv=0.0, reddening_law=None) -> Tuple[float, float, float, int]:
+                                      vistype="vis2", ebminv=0.0, reddening_law=None,
+                                      image_normalization=None) -> Tuple[float, float, float, int]:
     """
     Adding the background component to the model and calculating the reduced chi2 between the observed interferometric data and the model with an overresolved background component.
     
@@ -591,7 +671,7 @@ def chi2_for_optimisation_overresolved(frac, ref_wavelength, container_data, img
     """
     container_model = calc_observables_with_secondary(
         container_data, img_ffts, img_sed, float(frac), ref_wavelength,
-        ebminv=ebminv, reddening_law=reddening_law)
+        ebminv=ebminv, reddening_law=reddening_law, image_normalization=image_normalization)
 
     chi2, chi2_red, loglike, n_data=oi_container_chi2(container_data, container_model, vistype=vistype)
     return chi2, chi2_red, loglike, n_data
@@ -606,10 +686,14 @@ def monochromatic_chi(
         extra_title: str=None,
         log_plotv: bool=False,
         ebminv: float=0.0,
-        reddening_law: str=None
+        reddening_law: str=None,
+        image_normalization=None
 ) -> Tuple[float, float,float, int]:
     """
     Wrapper to calculate chi2 and reduced chi2 for a monochromatic model without background.
+
+    With image_normalization from load_image_flux_normalization, use intrinsic
+    image fluxes and the shared H-band reference instead of reading a model SED.
 
     ----------
     Parameters
@@ -645,8 +729,11 @@ def monochromatic_chi(
     """
   
     img_ffts=distroi.read_image_list(simulation_dir, img_dir)
-    img_sed = distroi.read_sed_mcfost(str(Path(simulation_dir) / "data_th" / "sed_rt.fits.gz"))
-    container_model = calc_observables_with_secondary(container_data, img_ffts, img_sed, ebminv=ebminv, reddening_law=reddening_law)
+    img_sed = (distroi.read_sed_mcfost(str(Path(simulation_dir) / "data_th" / "sed_rt.fits.gz"))
+               if image_normalization is None else None)
+    container_model = calc_observables_with_secondary(
+        container_data, img_ffts, img_sed, ebminv=ebminv, reddening_law=reddening_law,
+        image_normalization=image_normalization)
     chi2, chi2_red, likelihood, num_points=oi_container_chi2(container_data, container_model, vistype=vistype)
 
     if plot:    
@@ -665,13 +752,13 @@ def monochromatic_chi(
         with obg.diagnostic_plot("Monochromatic interferometry secondary comparison"):
             plot_secondary_comparison(
                 container_data, img_ffts, img_sed, fig_dir, vistype,
-                extra_title, log_plotv, ebminv, reddening_law)
+                extra_title, log_plotv, ebminv, reddening_law, image_normalization=image_normalization)
 
     return chi2, chi2_red, likelihood, num_points
 
 
 def background_objective(frac: float, ref_wavelength: float, container_data: Any, img_ffts: Any, img_sed=None,
-                         vistype="vis2", ebminv=0.0, reddening_law=None) -> float:
+                         vistype="vis2", ebminv=0.0, reddening_law=None, image_normalization=None) -> float:
     _, chi2_red, _, _ = chi2_for_optimisation_overresolved(
         frac=frac,
         ref_wavelength=ref_wavelength,
@@ -679,6 +766,7 @@ def background_objective(frac: float, ref_wavelength: float, container_data: Any
         img_ffts=img_ffts,
         img_sed=img_sed,
         vistype=vistype, ebminv=ebminv, reddening_law=reddening_law,
+        image_normalization=image_normalization,
     )
     return float(chi2_red)
 
@@ -695,7 +783,8 @@ def monochromatic_chi_with_background(
         extra_title: str=None,
         log_plotv: bool=False,
         ebminv: float=0.0,
-        reddening_law: str=None
+        reddening_law: str=None,
+        image_normalization=None
 ) -> Tuple[float, float, float, int, float]:
     """
     Calculate chi2 and reduced chi2 for a monochromatic model with background.
@@ -710,7 +799,11 @@ def monochromatic_chi_with_background(
     container_data : OIContainer
         Container with data observables.
     img_sed : distroi.data.sed.SED, optional
-        SED object containing the model SED to scale for the overresolved flux. If None, load the unmodified MCFOST SED from the simulation directory.
+        SED object containing the model SED to scale for the overresolved flux.
+        If None, load the model SED unless image_normalization is supplied.
+    image_normalization : dict, optional
+        Intrinsic flux reference from load_image_flux_normalization. Uses image
+        fluxes instead of a model SED for the secondary and background components.
     wave_for_background : float
         Wavelength in micrometer for which the background is calculated.
     frac_for_background : float, optional
@@ -741,12 +834,12 @@ def monochromatic_chi_with_background(
     
     
     img_ffts = distroi.read_image_list(simulation_dir, img_dir)
-    if img_sed is None:
+    if img_sed is None and image_normalization is None:
         img_sed = distroi.read_sed_mcfost(str(Path(simulation_dir) / "data_th" / "sed_rt.fits.gz"))
 
     if frac_for_background is None:
         frac_min = minimize_scalar(
-            lambda x: background_objective(x, ref_wavelength=wave_for_background, container_data=container_data, img_ffts=img_ffts, img_sed=img_sed, vistype=vistype, ebminv=ebminv, reddening_law=reddening_law),
+            lambda x: background_objective(x, ref_wavelength=wave_for_background, container_data=container_data, img_ffts=img_ffts, img_sed=img_sed, vistype=vistype, ebminv=ebminv, reddening_law=reddening_law, image_normalization=image_normalization),
             bounds=(0.0, 0.5),
             method="bounded",
             options={"xatol": 1e-4}
@@ -757,7 +850,7 @@ def monochromatic_chi_with_background(
     
     container_model = calc_observables_with_secondary(
         container_data, img_ffts, img_sed, frac_best, wave_for_background,
-            ebminv=ebminv, reddening_law=reddening_law)
+        ebminv=ebminv, reddening_law=reddening_law, image_normalization=image_normalization)
 
     chi2, chi2_red,loglike, num_points=oi_container_chi2(container_data, container_model, vistype=vistype)
 
@@ -778,7 +871,7 @@ def monochromatic_chi_with_background(
         with obg.diagnostic_plot("Monochromatic interferometry secondary comparison with background enabled"):
             plot_secondary_comparison(
                 container_data, img_ffts, img_sed, fig_dir, vistype,
-                extra_title, log_plotv, ebminv, reddening_law)
+                extra_title, log_plotv, ebminv, reddening_law, image_normalization=image_normalization)
 
     return chi2, chi2_red, loglike, num_points, frac_best
 
@@ -799,7 +892,8 @@ def chromatic_chi(
         extra_title: str=None,
         log_plotv: bool=False,
         ebminv: float = 0.0,
-        reddening_law: str = None
+        reddening_law: str = None,
+        image_normalization=None
 ) -> Tuple[float, float,float, int]:
     """
     Wrapper to calculate chi2 and reduced chi2 for a chromatic model without background.
@@ -816,7 +910,11 @@ def chromatic_chi(
     vistype : {'vis2', 'vis', 'fcorr'}, optional
         Type of visibility to be used in the chi2 calculation. Default is 'vis2'.
     img_sed : distroi.data.sed.SED, optional
-        SED object containing the model SED to scale for the overresolved flux. If None, load the unmodified MCFOST SED from the simulation directory.
+        SED object containing the model SED to scale for the overresolved flux.
+        If None, load the model SED unless image_normalization is supplied.
+    image_normalization : dict, optional
+        Intrinsic flux reference from load_image_flux_normalization. Uses image
+        fluxes instead of a model SED for the secondary and background components.
     wave_for_background : float, optional
         Wavelength in micrometer for which the background is calculated. Default is None and means that there is no background (overresolved) flux.
     frac_for_background : float, optional
@@ -843,7 +941,7 @@ def chromatic_chi(
         Number of data points used in the chi2 calculation.
      """
 
-    if img_sed is None:
+    if img_sed is None and image_normalization is None:
         img_sed = distroi.read_sed_mcfost(str(Path(simulation_dir) / "data_th" / "sed_rt.fits.gz"))
     img_dir = [img_dir] if isinstance(img_dir, str) else list(img_dir)
     img_ffts=[]
@@ -868,7 +966,7 @@ def chromatic_chi(
 
         if frac_for_background is None:
             frac_min = minimize_scalar(
-                lambda x: background_objective(x, ref_wavelength=wave_for_background, container_data=container_data, img_ffts=img_ffts, img_sed=img_sed, vistype=vistype, ebminv=ebminv, reddening_law=reddening_law),
+                lambda x: background_objective(x, ref_wavelength=wave_for_background, container_data=container_data, img_ffts=img_ffts, img_sed=img_sed, vistype=vistype, ebminv=ebminv, reddening_law=reddening_law, image_normalization=image_normalization),
                 bounds=(0.0, 0.5),
                 method="bounded",
                 options={"xatol": 1e-4}
@@ -879,10 +977,10 @@ def chromatic_chi(
         
         container_model = calc_observables_with_secondary(
             container_data, img_ffts, img_sed, frac_best, wave_for_background,
-            ebminv=ebminv, reddening_law=reddening_law)
+            ebminv=ebminv, reddening_law=reddening_law, image_normalization=image_normalization)
     else:
         # No background component, just the accretion secondary that is fixed for IRAS08 based on Hillen et al 2016. For other objects, this should be changed to a more appropriate value or made a free parameter in the optimisation.
-        container_model = calc_observables_with_secondary(container_data, img_ffts, img_sed, ebminv=ebminv, reddening_law=reddening_law)
+        container_model = calc_observables_with_secondary(container_data, img_ffts, img_sed, ebminv=ebminv, reddening_law=reddening_law, image_normalization=image_normalization)
       
     
     chi2, chi2_red, likelihood, num_points=oi_container_chi2(container_data, container_model, vistype=vistype)
@@ -903,7 +1001,7 @@ def chromatic_chi(
         with obg.diagnostic_plot("Chromatic interferometry secondary comparison"):
             plot_secondary_comparison(
                 container_data, img_ffts, img_sed, fig_dir, vistype,
-                extra_title, log_plotv, ebminv, reddening_law)
+                extra_title, log_plotv, ebminv, reddening_law, image_normalization=image_normalization)
 
     return chi2, chi2_red, likelihood, num_points
 

@@ -46,6 +46,7 @@ import shutil
 
 from pathlib import Path
 
+from lib.obriy_json import json_default
 import lib.obriy_general as obg
 import lib.obriy_interferometry as obi
 import lib.obriy_sed as obs
@@ -220,7 +221,7 @@ class ParaFile:
         self._param_map["number_of_stars"] = (start_line + 1, 0)
         # Add  parameters for each star
         if start_line != -1:
-            lines_per_star = 4
+            lines_per_star = 3
             for i in range(num_stars):
                 base = start_line +2+ i * lines_per_star
                 self._param_map[f"star_{i+1}_Temp"] = (base + 0, 0)
@@ -877,12 +878,18 @@ def write_mcfost_paramfile(cfg: Dict[str, Any], fidelity: Dict[str, Any], outdir
     else:
         pf.save(param_path)
     with open(outdir / "config_used.json", "w") as f:
-        json.dump({"cfg": cfg, "fidelity": fidelity}, f, indent=2)
+        json.dump({"cfg": cfg, "fidelity": fidelity}, f, indent=2, default=json_default)
     
     return param_path
 
 
-def run_mcfost(fidelity: dict, param_path: Path, workdir: Path, puffed_up_rim: bool=False, cfg: Dict[str, Any]={},*,alma_spec=None) -> None:
+def run_mcfost(fidelity: dict, param_path: Path, workdir: Path, puffed_up_rim: bool=False, phantom: str=None, cfg: Dict[str, Any]={},*,alma_spec=None, extra_args: list[str] | None=None) -> None:
+
+    """Run all requested products, appending extra_args to every MCFOST command."""
+    def run_command(parameter_path, directory, **kwargs):
+        if extra_args:
+            kwargs["options"] = list(kwargs.get("options") or []) + list(extra_args)
+        run_mcfost_safe(parameter_path, directory, **kwargs)
 
     print(f"run mcfost in {workdir}")
     # base
@@ -891,12 +898,14 @@ def run_mcfost(fidelity: dict, param_path: Path, workdir: Path, puffed_up_rim: b
     
     if puffed_up_rim:
         puffed_options = ["-puffed_up_rim", f"{cfg.get('puffed_h_rim_over_h0', 0)}", f"{cfg.get('puffed_r_rim', 0)}", f"{cfg.get('puffed_delta_r', 0)}"]
-        run_mcfost_safe(param_path, workdir, options=puffed_options, logfile="mcfost_temp.log")
-        run_mcfost_safe(param_path, workdir, options=["-disk_struct"] + puffed_options, logfile="mcfost_base_struct.log")
-                
+        run_command(param_path, workdir, options=puffed_options, logfile="mcfost_temp.log")
+        run_command(param_path, workdir, options=["-disk_struct"] + puffed_options, logfile="mcfost_base_struct.log")
+    elif phantom:
+        run_command(param_path, workdir, options=["-phantom", phantom], logfile="mcfost_temp.log")
+        run_command(param_path, workdir, options=["-disk_struct", "-phantom", phantom], logfile="mcfost_base_struct.log")
     else:
-        run_mcfost_safe(param_path, workdir, logfile="mcfost_temp.log")
-        run_mcfost_safe(param_path, workdir, options=["-disk_struct"], logfile="mcfost_base_struct.log")
+        run_command(param_path, workdir, logfile="mcfost_temp.log")
+        run_command(param_path, workdir, options=["-disk_struct"], logfile="mcfost_base_struct.log")
         
     
     if "vis2_1perband" in fidelity["products"]:
@@ -906,25 +915,25 @@ def run_mcfost(fidelity: dict, param_path: Path, workdir: Path, puffed_up_rim: b
                 continue
     
             print(f"Running MCFOST for vis2_1perband at {w} micron")
-            run_mcfost_safe(param_path, workdir, options=["-img", f"{w}"] + (puffed_options if puffed_up_rim else []), logfile=f"mcfost_{w:.2f}.log")
+            run_command(param_path, workdir, options=["-img", f"{w}"] + (puffed_options if puffed_up_rim else []) + (["-phantom", phantom] if phantom else []), logfile=f"mcfost_{w:.2f}.log")
     if "pdi_V" in fidelity["products"]:
         for w in [0.55]:
             if os.path.exists(str(workdir)+"/data_"+str(w)+"/"):   
                 print(f"Image at {w} micron already exists in {str(workdir)+'data_'+str(w)+'/'} folder. Skipping simulation.")
                 continue
-            run_mcfost_safe(param_path, workdir, options=["-img", f"{w}"] + (puffed_options if puffed_up_rim else []), logfile=f"mcfost_{w:.2f}.log")
+            run_command(param_path, workdir, options=["-img", f"{w}"] + (puffed_options if puffed_up_rim else []) + (["-phantom", phantom] if phantom else []), logfile=f"mcfost_{w:.2f}.log")
     if "pdi_I" in fidelity["products"]:
         for w in [0.82]:
             if os.path.exists(str(workdir)+"/data_"+str(w)+"/"):   
                 print(f"Image at {w} micron already exists in {str(workdir)+'data_'+str(w)+'/'} folder. Skipping simulation.")
                 continue
-            run_mcfost_safe(param_path, workdir, options=["-img", f"{w}"] + (puffed_options if puffed_up_rim else []), logfile=f"mcfost_{w:.2f}.log")
+            run_command(param_path, workdir, options=["-img", f"{w}"] + (puffed_options if puffed_up_rim else []) + (["-phantom", phantom] if phantom else []), logfile=f"mcfost_{w:.2f}.log")
     if "pdi_H" in fidelity["products"]:
         for w in [1.63]:
             if os.path.exists(str(workdir)+"/data_"+str(w)+"/"):   
                 print(f"Image at {w} micron already exists in {str(workdir)+'data_'+str(w)+'/'} folder. Skipping simulation.")
                 continue
-            run_mcfost_safe(param_path, workdir, options=["-img", f"{w}"] + (puffed_options if puffed_up_rim else []), logfile=f"mcfost_{w:.2f}.log")
+            run_command(param_path, workdir, options=["-img", f"{w}"] + (puffed_options if puffed_up_rim else []) + (["-phantom", phantom] if phantom else []), logfile=f"mcfost_{w:.2f}.log")
     
     if "alma" in fidelity["products"]:
         if alma_spec is None:
@@ -949,10 +958,10 @@ def run_mcfost(fidelity: dict, param_path: Path, workdir: Path, puffed_up_rim: b
 
         wavelength_text = f'{alma_spec["wavelength_um"]:.3f}'
 
-        run_mcfost_safe(
+        run_command(
             alma_param_path.resolve(),
             workdir,
-            options=["-img", wavelength_text, "-casa"] + (puffed_options if puffed_up_rim else []),
+            options=["-img", wavelength_text, "-casa"] + (puffed_options if puffed_up_rim else []) + (["-phantom", phantom] if phantom else []),
             logfile="mcfost_alma.log",
         )
 
@@ -964,7 +973,7 @@ def run_mcfost(fidelity: dict, param_path: Path, workdir: Path, puffed_up_rim: b
     #     if os.path.exists(str(workdir)+"/data_"+str(w)+"/"):   
     #         print(f"Image at {w} micron already exists in {str(workdir)+'data_'+str(w)+'/'} folder. Skipping simulation.")
     #         continue
-    #     run_mcfost_safe(param_path, workdir, options=["-img", f"{w}", "-casa"], logfile=f"mcfost_{w:.2f}.log")
+    #     run_command(param_path, workdir, options=["-img", f"{w}", "-casa"], logfile=f"mcfost_{w:.2f}.log")
 
     if "vis2_chromatic" in fidelity["products"]: # all wavelengths for chromatic visibilities (PIONIER, MATISSE, GRAVITY) + full PDI
         for w in [0.55, 0.82, 1.5,1.55,1.6,1.63,1.65,1.7,1.75,1.8,1.85,1.9,
@@ -974,7 +983,7 @@ def run_mcfost(fidelity: dict, param_path: Path, workdir: Path, puffed_up_rim: b
             if os.path.exists(str(workdir)+"/data_"+str(w)+"/"):   
                 print(f"Image at {w} micron already exists in {str(workdir)+'data_'+str(w)+'/'} folder. Skipping simulation.")
                 continue
-            run_mcfost_safe(param_path, workdir, options=["-img", f"{w}"] + (puffed_options if puffed_up_rim else []), logfile=f"mcfost_{w:.2f}.log")
+            run_command(param_path, workdir, options=["-img", f"{w}"] + (puffed_options if puffed_up_rim else []) + (["-phantom", phantom] if phantom else []), logfile=f"mcfost_{w:.2f}.log")
 
 
 
@@ -990,6 +999,14 @@ def load_and_score_outputs(fidelity: Dict[str, Any], workdir: Path, data_arg:Dic
     print(f'[obriy_mcfost] fidelity["stage"] = {fidelity["stage"]}')
     print(f'[obriy_mcfost] fidelity["products"] = {fidelity["products"]}')  
     additional_info = {}
+
+    # Preserve callers that do not supply fixed foreground reddening.
+    fixed_ebv = getattr(args, "ebv", None)
+    if fixed_ebv is not None:
+        if not 0 <= fixed_ebv < float("inf"):
+            raise ValueError("Fixed E(B-V) must be finite and nonnegative.")
+        if "sed" in fidelity["products"]:
+            raise ValueError("Fixed E(B-V) requires fidelity products without sed.")
 
     if args.plot_intermediate:
         with obg.diagnostic_plot("Figure directory creation"):
@@ -1023,7 +1040,9 @@ def load_and_score_outputs(fidelity: Dict[str, Any], workdir: Path, data_arg:Dic
 
 
     sed_path = workdir / "data_th" / "sed_rt.fits.gz"
-    if not sed_path.exists():
+    # Stages without observed SED scoring use intrinsic image fluxes instead.
+    requires_model_sed = "sed" in fidelity["products"]
+    if requires_model_sed and not sed_path.exists():
         reason = f"Required MCFOST SED output not found: {sed_path}"
         print(f"[obriy_mcfost] {reason}")
         additional_info["failure"] = {
@@ -1060,7 +1079,7 @@ def load_and_score_outputs(fidelity: Dict[str, Any], workdir: Path, data_arg:Dic
                 for figure_number in set(plt.get_fignums()) - existing_figures:
                     plt.close(figure_number)
 
-    ebminv_sed=0.0
+    ebminv_sed = 0.0 if fixed_ebv is None else fixed_ebv
     if "sed" in fidelity["products"]:
         chi2_sed, chi2_reduced_sed, loglike_sed, ebminv_sed= obs.chi2_SED_with_reddening(str(workdir.name), str(workdir.parent)+'/', data_wave=data_sed[0], data_flux=data_sed[1],data_err=data_sed[2],
                                                 plot=args.plot_intermediate, description=simulation_name)
@@ -1070,29 +1089,41 @@ def load_and_score_outputs(fidelity: Dict[str, Any], workdir: Path, data_arg:Dic
             "loglike": loglike_sed,
             "ebminv": ebminv_sed
         }
+    else:
+        additional_info["reddening"] = {
+            "ebv": ebminv_sed,
+            "source": "defaulted" if fixed_ebv is None else "supplied",
+        }
     
     if "vis2_1perband" in fidelity["products"]:
+        full_wavelengths = [1.65, 2.2, 3.5, 10.0]
+        normalization_options = {}
+        if "sed" not in fidelity["products"]:
+            normalization = obi.load_image_flux_normalization(
+                workdir, full_wavelengths, args.overresolved_flux_fit_for_interferometry)
+            normalization_options["image_normalization"] = normalization
+            additional_info["interferometry_normalization"] = normalization
         if args.overresolved_flux_fit_for_interferometry:
             full_wavelengths=[1.65, 2.2, 3.5, 10.0]
             wave_for_background=args.overresolved_flux_fit_for_interferometry
             closest = min(full_wavelengths, key=lambda x: abs(x - wave_for_background))
-            model_sed=distroi.read_sed_mcfost(str(sed_path))
+            model_sed = distroi.read_sed_mcfost(str(sed_path)) if requires_model_sed else None
 
             container_data=container_data_pionier if closest==1.65 else container_data_gravity if closest ==2.2 else container_data_matisse_l if closest==3.5 else container_data_matisse_n if closest==10.0 else None
             img_dir = f"data_{closest}/"
-            _, _, _, _, frac_closest_wavelength_optimised= obi.monochromatic_chi_with_background(str(workdir), img_dir=img_dir, container_data=container_data, img_sed=model_sed, wave_for_background=wave_for_background, vistype='vis' if container_data.vis_in_fcorr else 'vis2', plot=args.plot_intermediate, fig_dir=str(workdir)+'/figures/', extra_title=f"Reference for overresolved flux, wavelength {closest}", log_plotv=False, ebminv=ebminv_sed)
+            _, _, _, _, frac_closest_wavelength_optimised= obi.monochromatic_chi_with_background(str(workdir), img_dir=img_dir, container_data=container_data, img_sed=model_sed, wave_for_background=wave_for_background, vistype='vis' if container_data.vis_in_fcorr else 'vis2', plot=args.plot_intermediate, fig_dir=str(workdir)+'/figures/', extra_title=f"Reference for overresolved flux, wavelength {closest}", log_plotv=False, ebminv=ebminv_sed, **normalization_options)
                 
 
-            chi2_pionier, chi2_red_pionier, loglike_pionier, num_points_pionier, _= obi.monochromatic_chi_with_background(str(workdir), img_dir="data_1.65/", container_data=container_data_pionier,  img_sed=model_sed, wave_for_background=args.overresolved_flux_fit_for_interferometry,frac_for_background=frac_closest_wavelength_optimised, vistype='vis2', plot=args.plot_intermediate, fig_dir=str(workdir)+'/figures/', extra_title="PIONIER 1.65", log_plotv=False, ebminv=ebminv_sed)
-            chi2_gravity, chi2_red_gravity, loglike_gravity, num_points_gravity, _= obi.monochromatic_chi_with_background(str(workdir), img_dir="data_2.2/", container_data=container_data_gravity,  img_sed=model_sed, wave_for_background=args.overresolved_flux_fit_for_interferometry, frac_for_background=frac_closest_wavelength_optimised, vistype='vis2', plot=args.plot_intermediate, fig_dir=str(workdir)+'/figures/', extra_title="GRAVITY 2.2", log_plotv=False, ebminv=ebminv_sed)
-            chi2_matisse_l, chi2_red_matisse_l, loglike_matisse_l, num_points_matisse_l, _= obi.monochromatic_chi_with_background(str(workdir), img_dir="data_3.5/", container_data=container_data_matisse_l,  img_sed=model_sed, wave_for_background=args.overresolved_flux_fit_for_interferometry,frac_for_background=frac_closest_wavelength_optimised,  vistype='vis2', plot=args.plot_intermediate, fig_dir=str(workdir)+'/figures/', extra_title="MATISSE L 3.5", log_plotv=True, ebminv=ebminv_sed)
-            chi2_matisse_n, chi2_red_matisse_n, loglike_matisse_n, num_points_matisse_n, _= obi.monochromatic_chi_with_background(str(workdir), img_dir="data_10.0/", container_data=container_data_matisse_n,  img_sed=model_sed, wave_for_background=args.overresolved_flux_fit_for_interferometry, frac_for_background=frac_closest_wavelength_optimised, vistype='vis', plot=args.plot_intermediate, fig_dir=str(workdir)+'/figures/', extra_title="MATISSE N 10.0", log_plotv=False, ebminv=ebminv_sed)
+            chi2_pionier, chi2_red_pionier, loglike_pionier, num_points_pionier, _= obi.monochromatic_chi_with_background(str(workdir), img_dir="data_1.65/", container_data=container_data_pionier,  img_sed=model_sed, wave_for_background=args.overresolved_flux_fit_for_interferometry,frac_for_background=frac_closest_wavelength_optimised, vistype='vis2', plot=args.plot_intermediate, fig_dir=str(workdir)+'/figures/', extra_title="PIONIER 1.65", log_plotv=False, ebminv=ebminv_sed, **normalization_options)
+            chi2_gravity, chi2_red_gravity, loglike_gravity, num_points_gravity, _= obi.monochromatic_chi_with_background(str(workdir), img_dir="data_2.2/", container_data=container_data_gravity,  img_sed=model_sed, wave_for_background=args.overresolved_flux_fit_for_interferometry, frac_for_background=frac_closest_wavelength_optimised, vistype='vis2', plot=args.plot_intermediate, fig_dir=str(workdir)+'/figures/', extra_title="GRAVITY 2.2", log_plotv=False, ebminv=ebminv_sed, **normalization_options)
+            chi2_matisse_l, chi2_red_matisse_l, loglike_matisse_l, num_points_matisse_l, _= obi.monochromatic_chi_with_background(str(workdir), img_dir="data_3.5/", container_data=container_data_matisse_l,  img_sed=model_sed, wave_for_background=args.overresolved_flux_fit_for_interferometry,frac_for_background=frac_closest_wavelength_optimised,  vistype='vis2', plot=args.plot_intermediate, fig_dir=str(workdir)+'/figures/', extra_title="MATISSE L 3.5", log_plotv=True, ebminv=ebminv_sed, **normalization_options)
+            chi2_matisse_n, chi2_red_matisse_n, loglike_matisse_n, num_points_matisse_n, _= obi.monochromatic_chi_with_background(str(workdir), img_dir="data_10.0/", container_data=container_data_matisse_n,  img_sed=model_sed, wave_for_background=args.overresolved_flux_fit_for_interferometry, frac_for_background=frac_closest_wavelength_optimised, vistype='vis', plot=args.plot_intermediate, fig_dir=str(workdir)+'/figures/', extra_title="MATISSE N 10.0", log_plotv=False, ebminv=ebminv_sed, **normalization_options)
 
         else:
-            chi2_pionier, chi2_red_pionier, loglike_pionier, num_points_pionier= obi.monochromatic_chi(str(workdir), img_dir="data_1.65/", container_data=container_data_pionier, vistype='vis2', plot=args.plot_intermediate, fig_dir=str(workdir)+'/figures/', extra_title="PIONIER 1.65", log_plotv=False, ebminv=ebminv_sed)
-            chi2_gravity, chi2_red_gravity, loglike_gravity, num_points_gravity= obi.monochromatic_chi(str(workdir), img_dir="data_2.2/", container_data=container_data_gravity, vistype='vis2', plot=args.plot_intermediate, fig_dir=str(workdir)+'/figures/', extra_title="GRAVITY 2.2", log_plotv=False, ebminv=ebminv_sed)
-            chi2_matisse_l, chi2_red_matisse_l, loglike_matisse_l, num_points_matisse_l= obi.monochromatic_chi(str(workdir), img_dir="data_3.5/", container_data=container_data_matisse_l,vistype='vis2', plot=args.plot_intermediate, fig_dir=str(workdir)+'/figures/', extra_title="MATISSE L 3.5", log_plotv=True, ebminv=ebminv_sed)
-            chi2_matisse_n, chi2_red_matisse_n, loglike_matisse_n, num_points_matisse_n= obi.monochromatic_chi(str(workdir), img_dir="data_10.0/", container_data=container_data_matisse_n, vistype='vis', plot=args.plot_intermediate, fig_dir=str(workdir)+'/figures/', extra_title="MATISSE N 10.0", log_plotv=False, ebminv=ebminv_sed)
+            chi2_pionier, chi2_red_pionier, loglike_pionier, num_points_pionier= obi.monochromatic_chi(str(workdir), img_dir="data_1.65/", container_data=container_data_pionier, vistype='vis2', plot=args.plot_intermediate, fig_dir=str(workdir)+'/figures/', extra_title="PIONIER 1.65", log_plotv=False, ebminv=ebminv_sed, **normalization_options)
+            chi2_gravity, chi2_red_gravity, loglike_gravity, num_points_gravity= obi.monochromatic_chi(str(workdir), img_dir="data_2.2/", container_data=container_data_gravity, vistype='vis2', plot=args.plot_intermediate, fig_dir=str(workdir)+'/figures/', extra_title="GRAVITY 2.2", log_plotv=False, ebminv=ebminv_sed, **normalization_options)
+            chi2_matisse_l, chi2_red_matisse_l, loglike_matisse_l, num_points_matisse_l= obi.monochromatic_chi(str(workdir), img_dir="data_3.5/", container_data=container_data_matisse_l,vistype='vis2', plot=args.plot_intermediate, fig_dir=str(workdir)+'/figures/', extra_title="MATISSE L 3.5", log_plotv=True, ebminv=ebminv_sed, **normalization_options)
+            chi2_matisse_n, chi2_red_matisse_n, loglike_matisse_n, num_points_matisse_n= obi.monochromatic_chi(str(workdir), img_dir="data_10.0/", container_data=container_data_matisse_n, vistype='vis', plot=args.plot_intermediate, fig_dir=str(workdir)+'/figures/', extra_title="MATISSE N 10.0", log_plotv=False, ebminv=ebminv_sed, **normalization_options)
             frac_closest_wavelength_optimised=None
             wave_for_background=None
             
@@ -1136,7 +1167,13 @@ def load_and_score_outputs(fidelity: Dict[str, Any], workdir: Path, data_arg:Dic
         matisse_n_wavelengths = [7.0,8.0,9.0,10.0,11.0,12.0,13.0,14.0]
         full_wavelengths = pionier_wavelengths + gravity_wavelengths + matisse_l_wavelengths + matisse_n_wavelengths
 
-        model_sed=distroi.read_sed_mcfost(str(sed_path))
+        normalization_options = {}
+        if "sed" not in fidelity["products"]:
+            normalization = obi.load_image_flux_normalization(
+                workdir, full_wavelengths, args.overresolved_flux_fit_for_interferometry)
+            normalization_options["image_normalization"] = normalization
+            additional_info["interferometry_normalization"] = normalization
+        model_sed = distroi.read_sed_mcfost(str(sed_path)) if requires_model_sed else None
                                           
         if args.overresolved_flux_fit_for_interferometry:
             
@@ -1144,7 +1181,7 @@ def load_and_score_outputs(fidelity: Dict[str, Any], workdir: Path, data_arg:Dic
             closest = min(full_wavelengths, key=lambda x: abs(x - wave_for_background))
             container_data=container_data_pionier if closest in pionier_wavelengths else container_data_gravity if closest in gravity_wavelengths else container_data_matisse_l if closest in matisse_l_wavelengths else container_data_matisse_n
             img_dir = f"data_{closest}/"
-            _, _, _, _, frac_closest_wavelength_optimised= obi.monochromatic_chi_with_background(str(workdir), img_dir=img_dir, container_data=container_data, img_sed=model_sed, wave_for_background=wave_for_background, vistype='vis' if container_data.vis_in_fcorr else 'vis2', plot=args.plot_intermediate, fig_dir=str(workdir)+'/figures/', extra_title=f"Reference for overresolved flux, wavelength {closest}", log_plotv=False, ebminv=ebminv_sed)
+            _, _, _, _, frac_closest_wavelength_optimised= obi.monochromatic_chi_with_background(str(workdir), img_dir=img_dir, container_data=container_data, img_sed=model_sed, wave_for_background=wave_for_background, vistype='vis' if container_data.vis_in_fcorr else 'vis2', plot=args.plot_intermediate, fig_dir=str(workdir)+'/figures/', extra_title=f"Reference for overresolved flux, wavelength {closest}", log_plotv=False, ebminv=ebminv_sed, **normalization_options)
                         
         else:
             wave_for_background=None
@@ -1152,13 +1189,13 @@ def load_and_score_outputs(fidelity: Dict[str, Any], workdir: Path, data_arg:Dic
                 
 
         pionier_img_dirs=[f"data_{w}/" for w in pionier_wavelengths]
-        chi2_pionier, chi2_red_pionier, loglike_pionier, num_points_pionier= obi.chromatic_chi(str(workdir), img_dir=pionier_img_dirs, container_data=container_data_pionier, vistype='vis2', img_sed=model_sed, wave_for_background=wave_for_background,frac_for_background=frac_closest_wavelength_optimised, plot=args.plot_intermediate, fig_dir=str(workdir)+'/figures/', extra_title="PIONIER", log_plotv=False, ebminv=ebminv_sed)
+        chi2_pionier, chi2_red_pionier, loglike_pionier, num_points_pionier= obi.chromatic_chi(str(workdir), img_dir=pionier_img_dirs, container_data=container_data_pionier, vistype='vis2', img_sed=model_sed, wave_for_background=wave_for_background,frac_for_background=frac_closest_wavelength_optimised, plot=args.plot_intermediate, fig_dir=str(workdir)+'/figures/', extra_title="PIONIER", log_plotv=False, ebminv=ebminv_sed, **normalization_options)
         gravity_img_dirs=[f"data_{w}/" for w in gravity_wavelengths]
-        chi2_gravity, chi2_red_gravity, loglike_gravity, num_points_gravity= obi.chromatic_chi(str(workdir), img_dir=gravity_img_dirs, container_data=container_data_gravity, vistype='vis2', img_sed=model_sed, wave_for_background=wave_for_background,frac_for_background=frac_closest_wavelength_optimised, plot=args.plot_intermediate, fig_dir=str(workdir)+'/figures/', extra_title="GRAVITY", log_plotv=False, ebminv=ebminv_sed)
+        chi2_gravity, chi2_red_gravity, loglike_gravity, num_points_gravity= obi.chromatic_chi(str(workdir), img_dir=gravity_img_dirs, container_data=container_data_gravity, vistype='vis2', img_sed=model_sed, wave_for_background=wave_for_background,frac_for_background=frac_closest_wavelength_optimised, plot=args.plot_intermediate, fig_dir=str(workdir)+'/figures/', extra_title="GRAVITY", log_plotv=False, ebminv=ebminv_sed, **normalization_options)
         matisse_l_img_dirs=[f"data_{w}/" for w in matisse_l_wavelengths]
-        chi2_matisse_l, chi2_red_matisse_l, loglike_matisse_l, num_points_matisse_l= obi.chromatic_chi(str(workdir), img_dir=matisse_l_img_dirs, container_data=container_data_matisse_l,vistype='vis2', img_sed=model_sed, wave_for_background=wave_for_background,frac_for_background=frac_closest_wavelength_optimised, plot=args.plot_intermediate, fig_dir=str(workdir)+'/figures/', extra_title="MATISSE L", log_plotv=True, ebminv=ebminv_sed)
+        chi2_matisse_l, chi2_red_matisse_l, loglike_matisse_l, num_points_matisse_l= obi.chromatic_chi(str(workdir), img_dir=matisse_l_img_dirs, container_data=container_data_matisse_l,vistype='vis2', img_sed=model_sed, wave_for_background=wave_for_background,frac_for_background=frac_closest_wavelength_optimised, plot=args.plot_intermediate, fig_dir=str(workdir)+'/figures/', extra_title="MATISSE L", log_plotv=True, ebminv=ebminv_sed, **normalization_options)
         matisse_n_img_dirs=[f"data_{w}/" for w in matisse_n_wavelengths]
-        chi2_matisse_n, chi2_red_matisse_n, loglike_matisse_n, num_points_matisse_n= obi.chromatic_chi(str(workdir), img_dir=matisse_n_img_dirs, container_data=container_data_matisse_n, vistype='vis', img_sed=model_sed, wave_for_background=wave_for_background,frac_for_background=frac_closest_wavelength_optimised, plot=args.plot_intermediate, fig_dir=str(workdir)+'/figures/', extra_title="MATISSE N", log_plotv=False, ebminv=ebminv_sed)
+        chi2_matisse_n, chi2_red_matisse_n, loglike_matisse_n, num_points_matisse_n= obi.chromatic_chi(str(workdir), img_dir=matisse_n_img_dirs, container_data=container_data_matisse_n, vistype='vis', img_sed=model_sed, wave_for_background=wave_for_background,frac_for_background=frac_closest_wavelength_optimised, plot=args.plot_intermediate, fig_dir=str(workdir)+'/figures/', extra_title="MATISSE N", log_plotv=False, ebminv=ebminv_sed, **normalization_options)
         
         additional_info["vis2_chromatic"] = {
             'pionier':{
@@ -1224,26 +1261,28 @@ def load_and_score_outputs(fidelity: Dict[str, Any], workdir: Path, data_arg:Dic
             if results_i.get('diagnostic_plot_errors'):
                 additional_info.setdefault('diagnostic_plot_errors', []).extend(
                     f'I: {error}' for error in results_i['diagnostic_plot_errors'])
-            #to avoid machine precision issues due to the small values of Q and U, we can multiply them by representative factor of qphi, because we are interested in normalised values anyway and it is not affecting final differential quadrant results. 
-            if args.plot_intermediate:
-                with obg.diagnostic_plot("I-band diagnostic quadrant preparation and comparison"):
-                    max_val_for_order = np.nanmax(np.abs(results_i['mcfost_convolved']['q_phi']))
-                    order = np.floor(np.log10(max_val_for_order)) if max_val_for_order > 0 else 0
-                    size_convolved_i = results_i['mcfost_convolved']['img_q'].shape[0]
-                    r_out_quadrants=(size_convolved_i-1)*results_i['mcfost_convolved']['pixel_scale_mas']/2 #in mas, to avoid issues with the quadrant calculation, we can use the full size of the convolved image
-                    quadrant_results_sim_i = obp.differential_quadrants(results_i['mcfost_convolved']['img_q']*10**(-order), results_i['mcfost_convolved']['img_u']*10**(-order), pixel_scale_mas=results_i['mcfost_convolved']['pixel_scale_mas'], disk_pa_deg=disk_pa_deg, r_in_mas=0, r_out_mas=r_out_quadrants, flip_disk_y=False, plot=args.plot_intermediate, save=str(workdir)+'/figures/'+'quadrants_i_simulation.png', roi_mas=None)
-                    quadrant_results_sim_i_conv_unres_corr = None
-                    if 'mcfost_convolved_unresolved_corrected' in results_i:
-                        quadrant_results_sim_i_conv_unres_corr = obp.differential_quadrants(results_i['mcfost_convolved_unresolved_corrected']['img_q']*10**(-order), results_i['mcfost_convolved_unresolved_corrected']['img_u']*10**(-order), pixel_scale_mas=results_i['mcfost_convolved_unresolved_corrected']['pixel_scale_mas'], disk_pa_deg=disk_pa_deg, r_in_mas=0, r_out_mas=r_out_quadrants, flip_disk_y=False, plot=args.plot_intermediate, save=str(workdir)+'/figures/'+'quadrants_i_simulation_unresolved_corr.png', roi_mas=None)
-                    #we can use the same order as for the model to avoid any issues with the differential quadrant calculation
-                    quadrant_results_data_i = obp.differential_quadrants(pdi_data_i['pol_images']['Q']*10**(-order), pdi_data_i['pol_images']['U']*10**(-order), pixel_scale_mas=results_i['mcfost_convolved']['pixel_scale_mas'], disk_pa_deg=disk_pa_deg, r_in_mas=0, r_out_mas=r_out_quadrants, flip_disk_y=False, plot=args.plot_intermediate, save=str(workdir)+'/figures/'+'quadrants_i_data.png', roi_mas=None)
-                    quadrant_comparisons = [quadrant_results_data_i, quadrant_results_sim_i]
-                    quadrant_labels = ['Data', 'Model']
-                    if quadrant_results_sim_i_conv_unres_corr is not None:
-                        quadrant_comparisons.append(quadrant_results_sim_i_conv_unres_corr)
-                        quadrant_labels.append('Model Conv Unres Corr')
-                    fig, axes=obp.plot_quadrant_comparison(quadrant_comparisons, quadrant_labels, save=str(workdir)+'/figures/'+'quadrants_i_comparison.png')
-                    plt.close(fig)
+                
+            #disable the diagnostic quadrant preparation and comparison for now
+            # #to avoid machine precision issues due to the small values of Q and U, we can multiply them by representative factor of qphi, because we are interested in normalised values anyway and it is not affecting final differential quadrant results. 
+            # if args.plot_intermediate:
+            #     with obg.diagnostic_plot("I-band diagnostic quadrant preparation and comparison"):
+            #         max_val_for_order = np.nanmax(np.abs(results_i['mcfost_convolved']['q_phi']))
+            #         order = np.floor(np.log10(max_val_for_order)) if max_val_for_order > 0 else 0
+            #         size_convolved_i = results_i['mcfost_convolved']['img_q'].shape[0]
+            #         r_out_quadrants=(size_convolved_i-1)*results_i['mcfost_convolved']['pixel_scale_mas']/2 #in mas, to avoid issues with the quadrant calculation, we can use the full size of the convolved image
+            #         quadrant_results_sim_i = obp.differential_quadrants(results_i['mcfost_convolved']['img_q']*10**(-order), results_i['mcfost_convolved']['img_u']*10**(-order), pixel_scale_mas=results_i['mcfost_convolved']['pixel_scale_mas'], disk_pa_deg=disk_pa_deg, r_in_mas=0, r_out_mas=r_out_quadrants, flip_disk_y=False, plot=args.plot_intermediate, save=str(workdir)+'/figures/'+'quadrants_i_simulation.png', roi_mas=None)
+            #         quadrant_results_sim_i_conv_unres_corr = None
+            #         if 'mcfost_convolved_unresolved_corrected' in results_i:
+            #             quadrant_results_sim_i_conv_unres_corr = obp.differential_quadrants(results_i['mcfost_convolved_unresolved_corrected']['img_q']*10**(-order), results_i['mcfost_convolved_unresolved_corrected']['img_u']*10**(-order), pixel_scale_mas=results_i['mcfost_convolved_unresolved_corrected']['pixel_scale_mas'], disk_pa_deg=disk_pa_deg, r_in_mas=0, r_out_mas=r_out_quadrants, flip_disk_y=False, plot=args.plot_intermediate, save=str(workdir)+'/figures/'+'quadrants_i_simulation_unresolved_corr.png', roi_mas=None)
+            #         #we can use the same order as for the model to avoid any issues with the differential quadrant calculation
+            #         quadrant_results_data_i = obp.differential_quadrants(pdi_data_i['pol_images']['Q']*10**(-order), pdi_data_i['pol_images']['U']*10**(-order), pixel_scale_mas=results_i['mcfost_convolved']['pixel_scale_mas'], disk_pa_deg=disk_pa_deg, r_in_mas=0, r_out_mas=r_out_quadrants, flip_disk_y=False, plot=args.plot_intermediate, save=str(workdir)+'/figures/'+'quadrants_i_data.png', roi_mas=None)
+            #         quadrant_comparisons = [quadrant_results_data_i, quadrant_results_sim_i]
+            #         quadrant_labels = ['Data', 'Model']
+            #         if quadrant_results_sim_i_conv_unres_corr is not None:
+            #             quadrant_comparisons.append(quadrant_results_sim_i_conv_unres_corr)
+            #             quadrant_labels.append('Model Conv Unres Corr')
+            #         fig, axes=obp.plot_quadrant_comparison(quadrant_comparisons, quadrant_labels, save=str(workdir)+'/figures/'+'quadrants_i_comparison.png')
+            #         plt.close(fig)
             
             print(f'[obriy_mcfost] I band comparison uses {model_polarimetry_key}')
             data_cropped_i, model_cropped_i = obp.crop_to_same_size(
@@ -1260,13 +1299,13 @@ def load_and_score_outputs(fidelity: Dict[str, Any], workdir: Path, data_arg:Dic
                         calculate_ncc=False,  # NCC is neither scored nor plotted.
                         return_pixel_chi2=False
                     )
-            if args.plot_intermediate:
-                with obg.diagnostic_plot("I-band deconvolved Qphi and SSIM images"):
-                    if results_i.get('mcfost_convolved_unresolved_corrected', {}).get('q_phi_deconvolved') is not None:
-                        obp.plot_polarimetric_image(results_i['mcfost_convolved_unresolved_corrected']['q_phi_deconvolved'], 3.6, title=f'Model Qphi, conv, unres corr, decon', save=str(workdir)+'/figures'+'/model_q_phi_corr_conv_deconv_I.png', image_scale='asinh', roi_half_size=100)
-                    obp.plot_polarimetric_image(results_i['mcfost_convolved']['q_phi_deconvolved'], 3.6, title=f'Model Qphi, conv, decon', save=str(workdir)+'/figures'+'/model_q_phi_conv_deconv_I.png', image_scale='asinh', roi_half_size=100)
+            # if args.plot_intermediate:
+            #     with obg.diagnostic_plot("I-band deconvolved Qphi and SSIM images"):
+            #         if results_i.get('mcfost_convolved_unresolved_corrected', {}).get('q_phi_deconvolved') is not None:
+            #             obp.plot_polarimetric_image(results_i['mcfost_convolved_unresolved_corrected']['q_phi_deconvolved'], 3.6, title=f'Model Qphi, conv, unres corr, decon', save=str(workdir)+'/figures'+'/model_q_phi_corr_conv_deconv_I.png', image_scale='asinh', roi_half_size=100)
+            #         obp.plot_polarimetric_image(results_i['mcfost_convolved']['q_phi_deconvolved'], 3.6, title=f'Model Qphi, conv, decon', save=str(workdir)+'/figures'+'/model_q_phi_conv_deconv_I.png', image_scale='asinh', roi_half_size=100)
 
-                    obp.plot_polarimetric_image(metrics_i["ssim_image"], 3.6, title=f'ssim, score {metrics_i["ssim"]}', save=str(workdir)+'/figures'+'/ssim_image_I.png', image_scale='linear', roi_half_size=50)
+            #         obp.plot_polarimetric_image(metrics_i["ssim_image"], 3.6, title=f'ssim, score {metrics_i["ssim"]}', save=str(workdir)+'/figures'+'/ssim_image_I.png', image_scale='linear', roi_half_size=50)
 
             # Disabled legacy metric logging: these diagnostics are neither scored nor plotted.
             # obp.save_band_metrics(
@@ -1345,51 +1384,56 @@ def load_and_score_outputs(fidelity: Dict[str, Any], workdir: Path, data_arg:Dic
             if results_v.get('diagnostic_plot_errors'):
                 additional_info.setdefault('diagnostic_plot_errors', []).extend(
                     f'V: {error}' for error in results_v['diagnostic_plot_errors'])
+            
+            #disabled plotting because doubles with existing diagnostic plots
 
-            #to avoid machine precision issues due to the small values of Q and U, we can multiply them by representative factor of qphi, because we are interested in normalised values anyway and it is not affecting final differential quadrant results. 
-            if args.plot_intermediate:
-                with obg.diagnostic_plot("V-band diagnostic quadrant preparation and comparison"):
-                    max_val_for_order = np.nanmax(np.abs(results_v['mcfost_convolved']['q_phi']))
-                    order = np.floor(np.log10(max_val_for_order)) if max_val_for_order > 0 else 0
-                    size_convolved_v = results_v['mcfost_convolved']['img_q'].shape[0]
-                    r_out_quadrants=(size_convolved_v-1)*results_v['mcfost_convolved']['pixel_scale_mas']/2 #in mas, to avoid issues with the quadrant calculation, we can use the full size of the convolved image
-                    quadrant_results_sim_v = obp.differential_quadrants(results_v['mcfost_convolved']['img_q']*10**(-order), results_v['mcfost_convolved']['img_u']*10**(-order), pixel_scale_mas=results_v['mcfost_convolved']['pixel_scale_mas'], disk_pa_deg=disk_pa_deg, r_in_mas=0, r_out_mas=r_out_quadrants, flip_disk_y=False, plot=args.plot_intermediate, save=str(workdir)+'/figures/'+'quadrants_v_simulation.png', roi_mas=None)
-                    quadrant_results_sim_v_conv_unres_corr = None
-                    if 'mcfost_convolved_unresolved_corrected' in results_v:
-                        quadrant_results_sim_v_conv_unres_corr = obp.differential_quadrants(results_v['mcfost_convolved_unresolved_corrected']['img_q']*10**(-order), results_v['mcfost_convolved_unresolved_corrected']['img_u']*10**(-order), pixel_scale_mas=results_v['mcfost_convolved_unresolved_corrected']['pixel_scale_mas'], disk_pa_deg=disk_pa_deg, r_in_mas=0, r_out_mas=r_out_quadrants, flip_disk_y=False, plot=args.plot_intermediate, save=str(workdir)+'/figures/'+'quadrants_v_simulation_unresolved_corr.png', roi_mas=None)
-                    #we can use the same order as for the model to avoid any issues with the differential quadrant calculation
-                    quadrant_results_data_v = obp.differential_quadrants(pdi_data_v['pol_images']['Q']*10**(-order), pdi_data_v['pol_images']['U']*10**(-order), pixel_scale_mas=results_v['mcfost_convolved']['pixel_scale_mas'], disk_pa_deg=disk_pa_deg, r_in_mas=0, r_out_mas=r_out_quadrants, flip_disk_y=False, plot=args.plot_intermediate, save=str(workdir)+'/figures/'+'quadrants_v_data.png', roi_mas=None)
-                    quadrant_comparisons = [quadrant_results_data_v, quadrant_results_sim_v]
-                    quadrant_labels = ['Data', 'Model']
-                    if quadrant_results_sim_v_conv_unres_corr is not None:
-                        quadrant_comparisons.append(quadrant_results_sim_v_conv_unres_corr)
-                        quadrant_labels.append('Model Conv Unres Corr')
-                    fig, axes=obp.plot_quadrant_comparison(quadrant_comparisons, quadrant_labels, save=str(workdir)+'/figures/'+'quadrants_v_comparison.png')
-                    plt.close(fig)
-            if args.plot_intermediate:
-                with obg.diagnostic_plot("V-band deconvolved Qphi images"):
-                    if results_v.get('mcfost_convolved_unresolved_corrected', {}).get('q_phi_deconvolved') is not None:
-                        obp.plot_polarimetric_image(results_v['mcfost_convolved_unresolved_corrected']['q_phi_deconvolved'], 3.6, title=f'Model Qphi, conv, unres corr, decon', save=str(workdir)+'/figures'+'/model_q_phi_corr_conv_deconv_V.png', image_scale='asinh', roi_half_size=100)
-                    obp.plot_polarimetric_image(results_v['mcfost_convolved']['q_phi_deconvolved'], 3.6, title=f'Model Qphi, conv, decon', save=str(workdir)+'/figures'+'/model_q_phi_conv_deconv_V.png', image_scale='asinh', roi_half_size=100)
+            # #to avoid machine precision issues due to the small values of Q and U, we can multiply them by representative factor of qphi, because we are interested in normalised values anyway and it is not affecting final differential quadrant results. 
+            # if args.plot_intermediate:
+            #     with obg.diagnostic_plot("V-band diagnostic quadrant preparation and comparison"):
+            #         max_val_for_order = np.nanmax(np.abs(results_v['mcfost_convolved']['q_phi']))
+            #         order = np.floor(np.log10(max_val_for_order)) if max_val_for_order > 0 else 0
+            #         size_convolved_v = results_v['mcfost_convolved']['img_q'].shape[0]
+            #         r_out_quadrants=(size_convolved_v-1)*results_v['mcfost_convolved']['pixel_scale_mas']/2 #in mas, to avoid issues with the quadrant calculation, we can use the full size of the convolved image
+            #         quadrant_results_sim_v = obp.differential_quadrants(results_v['mcfost_convolved']['img_q']*10**(-order), results_v['mcfost_convolved']['img_u']*10**(-order), pixel_scale_mas=results_v['mcfost_convolved']['pixel_scale_mas'], disk_pa_deg=disk_pa_deg, r_in_mas=0, r_out_mas=r_out_quadrants, flip_disk_y=False, plot=args.plot_intermediate, save=str(workdir)+'/figures/'+'quadrants_v_simulation.png', roi_mas=None)
+            #         quadrant_results_sim_v_conv_unres_corr = None
+            #         if 'mcfost_convolved_unresolved_corrected' in results_v:
+            #             quadrant_results_sim_v_conv_unres_corr = obp.differential_quadrants(results_v['mcfost_convolved_unresolved_corrected']['img_q']*10**(-order), results_v['mcfost_convolved_unresolved_corrected']['img_u']*10**(-order), pixel_scale_mas=results_v['mcfost_convolved_unresolved_corrected']['pixel_scale_mas'], disk_pa_deg=disk_pa_deg, r_in_mas=0, r_out_mas=r_out_quadrants, flip_disk_y=False, plot=args.plot_intermediate, save=str(workdir)+'/figures/'+'quadrants_v_simulation_unresolved_corr.png', roi_mas=None)
+            #         #we can use the same order as for the model to avoid any issues with the differential quadrant calculation
+            #         quadrant_results_data_v = obp.differential_quadrants(pdi_data_v['pol_images']['Q']*10**(-order), pdi_data_v['pol_images']['U']*10**(-order), pixel_scale_mas=results_v['mcfost_convolved']['pixel_scale_mas'], disk_pa_deg=disk_pa_deg, r_in_mas=0, r_out_mas=r_out_quadrants, flip_disk_y=False, plot=args.plot_intermediate, save=str(workdir)+'/figures/'+'quadrants_v_data.png', roi_mas=None)
+            #         quadrant_comparisons = [quadrant_results_data_v, quadrant_results_sim_v]
+            #         quadrant_labels = ['Data', 'Model']
+            #         if quadrant_results_sim_v_conv_unres_corr is not None:
+            #             quadrant_comparisons.append(quadrant_results_sim_v_conv_unres_corr)
+            #             quadrant_labels.append('Model Conv Unres Corr')
+            #         fig, axes=obp.plot_quadrant_comparison(quadrant_comparisons, quadrant_labels, save=str(workdir)+'/figures/'+'quadrants_v_comparison.png')
+            #         plt.close(fig)
+            # if args.plot_intermediate:
+            #     with obg.diagnostic_plot("V-band deconvolved Qphi images"):
+            #         if results_v.get('mcfost_convolved_unresolved_corrected', {}).get('q_phi_deconvolved') is not None:
+            #             obp.plot_polarimetric_image(results_v['mcfost_convolved_unresolved_corrected']['q_phi_deconvolved'], 3.6, title=f'Model Qphi, conv, unres corr, decon', save=str(workdir)+'/figures'+'/model_q_phi_corr_conv_deconv_V.png', image_scale='asinh', roi_half_size=100)
+            #         obp.plot_polarimetric_image(results_v['mcfost_convolved']['q_phi_deconvolved'], 3.6, title=f'Model Qphi, conv, decon', save=str(workdir)+'/figures'+'/model_q_phi_conv_deconv_V.png', image_scale='asinh', roi_half_size=100)
             
             print(f'[obriy_mcfost] V band comparison uses {model_polarimetry_key}')
             data_cropped_v, model_cropped_v = obp.crop_to_same_size(
                 pdi_data_v['pol_images']['Q_phi'], results_v[model_polarimetry_key]['q_phi'])
             # SSIM is needed only for the optional diagnostic image.
             metrics_v = {}
-            if args.plot_intermediate:
-                with obg.diagnostic_plot("V-band SSIM calculation"):
-                    metrics_v = obp.full_image_metrics_noshift(
-                        data_cropped_v, model_cropped_v,
-                        normalize="zscore",          # good default for morphology
-                        ssim_win=None,                 # 7–15 is typical
-                        # return_pixel_chi2=True  # Unused by scoring and plots.
-                        calculate_ncc=False,  # NCC is neither scored nor plotted.
-                        return_pixel_chi2=False
-                    )
-            if args.plot_intermediate:
-                with obg.diagnostic_plot("V-band SSIM image"):
-                    obp.plot_polarimetric_image(metrics_v["ssim_image"], 3.6, title=f'ssim, score {metrics_v["ssim"]}', save=str(workdir)+'/figures'+'/ssim_image_V.png', image_scale='linear', roi_half_size=50)
+
+            #disabeled extra plotting
+
+            # if args.plot_intermediate:
+            #     with obg.diagnostic_plot("V-band SSIM calculation"):
+            #         metrics_v = obp.full_image_metrics_noshift(
+            #             data_cropped_v, model_cropped_v,
+            #             normalize="zscore",          # good default for morphology
+            #             ssim_win=None,                 # 7–15 is typical
+            #             # return_pixel_chi2=True  # Unused by scoring and plots.
+            #             calculate_ncc=False,  # NCC is neither scored nor plotted.
+            #             return_pixel_chi2=False
+            #         )
+            # if args.plot_intermediate:
+            #     with obg.diagnostic_plot("V-band SSIM image"):
+            #         obp.plot_polarimetric_image(metrics_v["ssim_image"], 3.6, title=f'ssim, score {metrics_v["ssim"]}', save=str(workdir)+'/figures'+'/ssim_image_V.png', image_scale='linear', roi_half_size=50)
 
             # Disabled legacy metric logging: these diagnostics are neither scored nor plotted.
             # obp.save_band_metrics(
@@ -1461,26 +1505,29 @@ def load_and_score_outputs(fidelity: Dict[str, Any], workdir: Path, data_arg:Dic
             if results_h.get('diagnostic_plot_errors'):
                 additional_info.setdefault('diagnostic_plot_errors', []).extend(
                     f'H: {error}' for error in results_h['diagnostic_plot_errors'])
-            #to avoid machine precision issues due to the small values of Q and U, we can multiply them by representative factor of qphi, because we are interested in normalised values anyway and it is not affecting final differential quadrant results. 
-            if args.plot_intermediate:
-                with obg.diagnostic_plot("H-band diagnostic quadrant preparation and comparison"):
-                    max_val_for_order = np.nanmax(np.abs(results_h['mcfost_convolved']['q_phi']))
-                    order = np.floor(np.log10(max_val_for_order)) if max_val_for_order > 0 else 0
-                    size_convolved_h = results_h['mcfost_convolved']['img_q'].shape[0]
-                    r_out_quadrants=(size_convolved_h-1)*12.27/2 #in mas, to avoid issues with the quadrant calculation, we can use the full size of the convolved image
-                    quadrant_results_sim_h = obp.differential_quadrants(results_h['mcfost_convolved']['img_q']*10**(-order), results_h['mcfost_convolved']['img_u']*10**(-order), pixel_scale_mas=results_h['mcfost_convolved']['pixel_scale_mas'], disk_pa_deg=disk_pa_deg, r_in_mas=0, r_out_mas=r_out_quadrants, flip_disk_y=False, plot=args.plot_intermediate, save=str(workdir)+'/figures/'+'quadrants_h_simulation.png', roi_mas=None)
-                    quadrant_results_sim_h_conv_unres_corr = None
-                    if 'mcfost_convolved_unresolved_corrected' in results_h:
-                        quadrant_results_sim_h_conv_unres_corr = obp.differential_quadrants(results_h['mcfost_convolved_unresolved_corrected']['img_q']*10**(-order), results_h['mcfost_convolved_unresolved_corrected']['img_u']*10**(-order), pixel_scale_mas=results_h['mcfost_convolved_unresolved_corrected']['pixel_scale_mas'], disk_pa_deg=disk_pa_deg, r_in_mas=0, r_out_mas=r_out_quadrants, flip_disk_y=False, plot=args.plot_intermediate, save=str(workdir)+'/figures/'+'quadrants_h_simulation_unresolved_corr.png', roi_mas=None)
-                    #we can use the same order as for the model to avoid any issues with the differential quadrant calculation
-                    quadrant_results_data_h = obp.differential_quadrants(pdi_data_h['pol_images']['Q']*10**(-order), pdi_data_h['pol_images']['U']*10**(-order), pixel_scale_mas=results_h['mcfost_convolved']['pixel_scale_mas'], disk_pa_deg=disk_pa_deg, r_in_mas=0, r_out_mas=r_out_quadrants, flip_disk_y=False, plot=args.plot_intermediate, save=str(workdir)+'/figures/'+'quadrants_h_data.png', roi_mas=None)
-                    quadrant_comparisons = [quadrant_results_data_h, quadrant_results_sim_h]
-                    quadrant_labels = ['Data', 'Model']
-                    if quadrant_results_sim_h_conv_unres_corr is not None:
-                        quadrant_comparisons.append(quadrant_results_sim_h_conv_unres_corr)
-                        quadrant_labels.append('Model Conv Unres Corr')
-                    fig, axes=obp.plot_quadrant_comparison(quadrant_comparisons, quadrant_labels,  save=str(workdir)+'/figures/'+'quadrants_h_comparison.png')
-                    plt.close(fig)
+            
+            #disabled for now extra plots
+            
+            # #to avoid machine precision issues due to the small values of Q and U, we can multiply them by representative factor of qphi, because we are interested in normalised values anyway and it is not affecting final differential quadrant results. 
+            # if args.plot_intermediate:
+            #     with obg.diagnostic_plot("H-band diagnostic quadrant preparation and comparison"):
+            #         max_val_for_order = np.nanmax(np.abs(results_h['mcfost_convolved']['q_phi']))
+            #         order = np.floor(np.log10(max_val_for_order)) if max_val_for_order > 0 else 0
+            #         size_convolved_h = results_h['mcfost_convolved']['img_q'].shape[0]
+            #         r_out_quadrants=(size_convolved_h-1)*12.27/2 #in mas, to avoid issues with the quadrant calculation, we can use the full size of the convolved image
+            #         quadrant_results_sim_h = obp.differential_quadrants(results_h['mcfost_convolved']['img_q']*10**(-order), results_h['mcfost_convolved']['img_u']*10**(-order), pixel_scale_mas=results_h['mcfost_convolved']['pixel_scale_mas'], disk_pa_deg=disk_pa_deg, r_in_mas=0, r_out_mas=r_out_quadrants, flip_disk_y=False, plot=args.plot_intermediate, save=str(workdir)+'/figures/'+'quadrants_h_simulation.png', roi_mas=None)
+            #         quadrant_results_sim_h_conv_unres_corr = None
+            #         if 'mcfost_convolved_unresolved_corrected' in results_h:
+            #             quadrant_results_sim_h_conv_unres_corr = obp.differential_quadrants(results_h['mcfost_convolved_unresolved_corrected']['img_q']*10**(-order), results_h['mcfost_convolved_unresolved_corrected']['img_u']*10**(-order), pixel_scale_mas=results_h['mcfost_convolved_unresolved_corrected']['pixel_scale_mas'], disk_pa_deg=disk_pa_deg, r_in_mas=0, r_out_mas=r_out_quadrants, flip_disk_y=False, plot=args.plot_intermediate, save=str(workdir)+'/figures/'+'quadrants_h_simulation_unresolved_corr.png', roi_mas=None)
+            #         #we can use the same order as for the model to avoid any issues with the differential quadrant calculation
+            #         quadrant_results_data_h = obp.differential_quadrants(pdi_data_h['pol_images']['Q']*10**(-order), pdi_data_h['pol_images']['U']*10**(-order), pixel_scale_mas=results_h['mcfost_convolved']['pixel_scale_mas'], disk_pa_deg=disk_pa_deg, r_in_mas=0, r_out_mas=r_out_quadrants, flip_disk_y=False, plot=args.plot_intermediate, save=str(workdir)+'/figures/'+'quadrants_h_data.png', roi_mas=None)
+            #         quadrant_comparisons = [quadrant_results_data_h, quadrant_results_sim_h]
+            #         quadrant_labels = ['Data', 'Model']
+            #         if quadrant_results_sim_h_conv_unres_corr is not None:
+            #             quadrant_comparisons.append(quadrant_results_sim_h_conv_unres_corr)
+            #             quadrant_labels.append('Model Conv Unres Corr')
+            #         fig, axes=obp.plot_quadrant_comparison(quadrant_comparisons, quadrant_labels,  save=str(workdir)+'/figures/'+'quadrants_h_comparison.png')
+            #         plt.close(fig)
                         
             print(f'[obriy_mcfost] H band comparison uses {model_polarimetry_key}')
             data_cropped_h, model_cropped_h = obp.crop_to_same_size(
@@ -1497,10 +1544,10 @@ def load_and_score_outputs(fidelity: Dict[str, Any], workdir: Path, data_arg:Dic
                         calculate_ncc=False,  # NCC is neither scored nor plotted.
                         return_pixel_chi2=False
                     )
-            if args.plot_intermediate:
-                with obg.diagnostic_plot("H-band SSIM image"):
-                    obp.plot_polarimetric_image(metrics_h["ssim_image"], 12.27, title=f'ssim, score {metrics_h["ssim"]}', save=str(workdir)+'/figures'+'/ssim_image_H.png', image_scale='linear', roi_half_size=30)
-            # Disabled legacy metric logging: these diagnostics are neither scored nor plotted.
+            # if args.plot_intermediate:
+            #     with obg.diagnostic_plot("H-band SSIM image"):
+            #         obp.plot_polarimetric_image(metrics_h["ssim_image"], 12.27, title=f'ssim, score {metrics_h["ssim"]}', save=str(workdir)+'/figures'+'/ssim_image_H.png', image_scale='linear', roi_half_size=30)
+            # # Disabled legacy metric logging: these diagnostics are neither scored nor plotted.
             # obp.save_band_metrics(
             # workdir,
             # band="H",
