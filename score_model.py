@@ -6,7 +6,47 @@ import math
 from pathlib import Path
 import time
 
-from run_model import json_ready, load_pipeline, positive_float, select_fidelity
+def positive_float(value):
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        raise argparse.ArgumentTypeError("Expected a finite positive number.")
+    return number
+
+
+def select_fidelity(settings, stage_name):
+    from lib.obriy_fidelity import map_budget_to_fidelity
+
+    if stage_name is None:
+        return map_budget_to_fidelity(settings["stages"][-1]["budget"], settings)
+    for stage in settings["stages"]:
+        if stage["stage"] == stage_name:
+            return map_budget_to_fidelity(stage["budget"], settings)
+    names = ", ".join(stage["stage"] for stage in settings["stages"])
+    raise ValueError(f"Unknown stage {stage_name!r}; choose from: {names}")
+
+
+def json_ready(value):
+    """Serialize scoring metadata as standard JSON; non-finite values become null."""
+    from lib.obriy_json import json_default
+
+    if isinstance(value, dict):
+        return {str(key): json_ready(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_ready(item) for item in value]
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return json_ready(json_default(value))
+
+
+def nonnegative_float(value):
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        raise argparse.ArgumentTypeError("Expected a finite nonnegative number.")
+    return number
 
 
 def main(argv=None):
@@ -16,6 +56,9 @@ def main(argv=None):
     parser.add_argument("--fidelity-config", type=Path, required=True,
                         help="Fidelity file; relative paths are resolved from the current directory.")
     parser.add_argument("--stage", help="Stage name; defaults to the last stage in the fidelity file.")
+    parser.add_argument("--ebv", type=nonnegative_float,
+                        help="Fixed foreground E(B-V) in magnitudes for interferometry. Only allowed "
+                             "when the selected fidelity products exclude sed; defaults to zero then.")
     parser.add_argument("--data-root", default="demo_ozstar",
                         choices=("demo_ozstar", "demo_mac", "ar_pup_ozstar"),
                         help="Observation preset used by SMAC3.load_data (default: demo_ozstar).")
@@ -41,8 +84,11 @@ def main(argv=None):
 
     settings = load_fidelity_config(fidelity_path)
     fidelity = select_fidelity(settings, args.stage)
+    if args.ebv is not None and "sed" in fidelity["products"]:
+        parser.error("--ebv requires a fidelity stage whose products do not include sed.")
     # Use the parameters that actually produced these outputs, including template defaults.
-    load_data, mcfost = load_pipeline()
+    import SMAC3 as pipeline
+    mcfost = pipeline.obm
     parameters = mcfost.ParaFile(str(para_path)).params
     cfg = dict(parameters)
     # ParaFile returns strings; these values also feed numerical diagnostics.
@@ -60,10 +106,10 @@ def main(argv=None):
         print(f"[score_model] Stage: {fidelity['stage']}; products: {fidelity['products']}", flush=True)
         # Load only the selected observations. PDI profiles use this model's fixed grid.
         if any(product.startswith("pdi_") for product in fidelity["products"]):
-            data = load_data(args.data_root, str(model_dir), fidelity["products"],
-                             pdi_grid=parameters, pdi_radial_bin_mas=args.pdi_radial_bin_mas)
+            data = pipeline.load_data(args.data_root, str(model_dir), fidelity["products"],
+                                      pdi_grid=parameters, pdi_radial_bin_mas=args.pdi_radial_bin_mas)
         else:
-            data = load_data(args.data_root, str(model_dir), fidelity["products"])
+            data = pipeline.load_data(args.data_root, str(model_dir), fidelity["products"])
 
         # MCFOST has already finished: read its outputs directly through the shared scorer.
         loss, additional_info = mcfost.load_and_score_outputs(fidelity, model_dir, data, args, cfg)

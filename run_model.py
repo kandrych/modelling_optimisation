@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Run a supplied MCFOST .para file and score it with the SMAC3 pipeline."""
+"""Generate MCFOST outputs from one supplied .para file without scoring.
+
+The selected fidelity stage controls the observables, just as in optimisation.
+Physical parameters, photon counts and image resolution come from the supplied
+.para file. Relative input/output paths (including --phantom) use --working-root.
+Extra --mcfost-args are passed verbatim; paths within them use the output directory.
+"""
 from __future__ import annotations
 
 import argparse
@@ -7,15 +13,9 @@ import json
 import math
 import os
 from pathlib import Path
+import shlex
 import shutil
 import time
-
-
-def positive_float(value):
-    number = float(value)
-    if not math.isfinite(number) or number <= 0:
-        raise argparse.ArgumentTypeError("Expected a finite positive number.")
-    return number
 
 
 def parse_args(argv=None):
@@ -31,20 +31,19 @@ def parse_args(argv=None):
                         help="New output directory, relative to working root or absolute.")
     parser.add_argument("--data-root", default="demo_ozstar",
                         choices=("demo_ozstar", "demo_mac", "ar_pup_ozstar"),
-                        help="Observation preset used by SMAC3.load_data (default: demo_ozstar).")
-    parser.add_argument("--plot-intermediate", action=argparse.BooleanOptionalAction, default=True,
-                        help="Save model comparison plots (enabled by default).")
-    parser.add_argument("--correct-unresolved-polarimetry", action="store_true")
-    parser.add_argument("--unresolved-correction-radius-px", type=positive_float)
-    parser.add_argument("--pdi-radial-bin-mas", type=positive_float, default=25.0)
-    parser.add_argument("--overresolved_flux_fit_for_interferometry", type=positive_float,
-                        help="Optional background-fit reference wavelength in microns, as in SMAC3.py.")
-    parser.add_argument("--puffed-up-rim", type=float, nargs=3,
+                        help="ALMA FITS-header preset for image geometry only (default: demo_ozstar).")
+    geometry = parser.add_mutually_exclusive_group()
+    geometry.add_argument("--puffed-up-rim", type=float, nargs=3,
                         metavar=("H_OVER_R", "R_AU", "DELTA_R"),
                         help="Optional MCFOST puffed-rim arguments; these are not stored in .para.")
+    geometry.add_argument("--phantom", type=str, default=None,
+                          help="Phantom snapshot, relative to working root or absolute.")
+
+    parser.add_argument("--mcfost-args", type=shlex.split, default=[], metavar="OPTIONS",
+                        help="Extra options appended to every MCFOST command. "
+                             "Use --mcfost-args='-fix_star'; quote paths containing spaces inside the value.")
+
     args = parser.parse_args(argv)
-    if args.correct_unresolved_polarimetry and args.unresolved_correction_radius_px is None:
-        parser.error("--correct-unresolved-polarimetry requires --unresolved-correction-radius-px.")
     if args.puffed_up_rim is not None and not all(math.isfinite(x) for x in args.puffed_up_rim):
         parser.error("Puffed-rim arguments must be finite.")
     return args
@@ -70,6 +69,12 @@ def resolve_inputs(args):
     for path in (para, fidelity):
         if not path.is_file():
             raise ValueError(f"Input file does not exist: {path}")
+    if args.phantom is not None:
+        phantom = resolve(Path(args.phantom))
+        if not phantom.is_file():
+            raise ValueError(f"Phantom snapshot does not exist: {phantom}")
+        # MCFOST runs with the output directory as its cwd.
+        args.phantom = str(phantom)
     output = resolve(args.output_dir)
     if output.exists():
         raise ValueError(f"Output directory already exists: {output}. Choose a new --output-dir.")
@@ -77,11 +82,13 @@ def resolve_inputs(args):
 
 
 def select_fidelity(settings, stage_name):
+    from lib.obriy_fidelity import map_budget_to_fidelity
+
     if stage_name is None:
-        return settings["stages"][-1]
+        return map_budget_to_fidelity(settings["stages"][-1]["budget"], settings)
     for stage in settings["stages"]:
         if stage["stage"] == stage_name:
-            return stage
+            return map_budget_to_fidelity(stage["budget"], settings)
     names = ", ".join(stage["stage"] for stage in settings["stages"])
     raise ValueError(f"Unknown stage {stage_name!r}; choose from: {names}")
 
@@ -110,18 +117,20 @@ def local_input_files(parameters, source_dir):
 
 
 def json_ready(value):
-    """Keep NumPy results readable as standard JSON; unmeasured values become null."""
+    """Keep run metadata readable as standard JSON; non-finite values become null."""
+    from lib.obriy_json import json_default
+
     if isinstance(value, dict):
         return {str(key): json_ready(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [json_ready(item) for item in value]
     if isinstance(value, Path):
         return str(value)
-    if hasattr(value, "tolist"):
-        return json_ready(value.tolist())
     if isinstance(value, float) and not math.isfinite(value):
         return None
-    return value
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return json_ready(json_default(value))
 
 
 def write_report(output, report):
@@ -131,28 +140,43 @@ def write_report(output, report):
 
 
 def load_pipeline():
-    # Importing SMAC3 defines its functions; it does not start optimisation.
     os.environ["MPLBACKEND"] = "Agg"
-    from SMAC3 import load_data
     from lib import obriy_mcfost
-    return load_data, obriy_mcfost
+    return obriy_mcfost
+
+
+def load_alma_spec(data_root):
+    """Read only the header needed to preserve the shared ALMA simulation grid."""
+    from astropy.io import fits
+    from lib.obriy_alma import alma_image_spec
+
+    folders = {
+        "demo_ozstar": Path("/fred/oz061/kandrych/Data/ALMA/IRAS08544-4431"),
+        "demo_mac": Path("/Users/katerynaandrych/Work/lin/Postdoc/Data/ALMA/IRAS08544-4431"),
+    }
+    if data_root not in folders:
+        raise ValueError(f"No ALMA image header configured for {data_root}.")
+    path = folders[data_root] / "IRAS08_cont_multiscale_robust0_2mas.image.pbcor.fits"
+    return alma_image_spec(fits.getheader(path))
 
 
 def evaluate(args):
+    """Generate the selected products and record execution status; no scoring."""
     from lib.obriy_fidelity import load_fidelity_config
 
     para, fidelity_path, output = resolve_inputs(args)
     settings = load_fidelity_config(fidelity_path)
     fidelity = select_fidelity(settings, args.stage)
-    load_data, mcfost = load_pipeline()
+    mcfost = load_pipeline()
     parameters = mcfost.ParaFile(str(para)).params
     cfg = dict(parameters)
-    # ParaFile returns strings; these two values feed numerical plot/scoring code.
-    for key in ("disk_pa", "zone_1_Rc"):
-        if key in cfg:
-            cfg[key] = float(cfg[key])
-    if args.puffed_up_rim is not None:
-        cfg.update(zip(("puffed_h_rim_over_h0", "puffed_r_rim", "puffed_delta_r"), args.puffed_up_rim))
+    puffed_up_rim = args.puffed_up_rim is not None
+    if puffed_up_rim:
+        height, radius, width = args.puffed_up_rim
+        cfg.update(puffed_h_rim_over_h0=height,
+                   puffed_r_rim=radius,
+                   puffed_delta_r=width)
+    alma_spec = load_alma_spec(args.data_root) if "alma" in fidelity["products"] else None
     auxiliary_files = local_input_files(parameters, para.parent)
     if shutil.which("mcfost") is None:
         raise RuntimeError("mcfost is not available in PATH. Load your normal modelling environment.")
@@ -176,34 +200,21 @@ def evaluate(args):
             shutil.copy2(para.parent / relative, destination)
         print(f"[run_model] Stage: {fidelity['stage']}; products: {fidelity['products']}", flush=True)
         print(f"[run_model] Output: {output}", flush=True)
-        if any(product.startswith('pdi_') for product in fidelity['products']):
-            data = load_data(args.data_root, str(output), fidelity['products'],
-                             pdi_grid=parameters, pdi_radial_bin_mas=args.pdi_radial_bin_mas)
-        else:
-            data = load_data(args.data_root, str(output), fidelity['products'])
-        # The shared loader can return empty SED arrays after a read failure.
-        # Refuse to turn missing observations into a zero contribution.
-        if "sed" in fidelity["products"] and any(len(column) == 0 for column in data["sed"]):
-            raise ValueError("SED observations are empty; check the selected observation preset and files.")
+        if getattr(args, "mcfost_args", None):
+            print(f"[run_model] Extra MCFOST arguments: {shlex.join(args.mcfost_args)}", flush=True)
         mcfost.run_mcfost(
-            fidelity, model_path, output, args.puffed_up_rim is not None, cfg,
-            alma_spec=data["alma"]["image_spec"] if "alma" in fidelity["products"] else None,
+            fidelity, model_path, output, puffed_up_rim, args.phantom, cfg,
+            alma_spec=alma_spec,
+            extra_args=getattr(args, "mcfost_args", None),
         )
-        loss, additional_info = mcfost.load_and_score_outputs(fidelity, output, data, args, cfg)
-        report["additional_info"] = additional_info
-        if "failure" in additional_info:
-            raise RuntimeError(f"Model comparison failed: {additional_info['failure']}")
-        if not math.isfinite(float(loss)):
-            raise RuntimeError(f"Model comparison returned a non-finite cost: {loss}")
-        report.update(status="SUCCESS", cost=float(loss))
+        report.update(status="SUCCESS")
     except Exception as error:
         report.update(status="FAILED", error={"type": type(error).__name__, "message": str(error)})
         raise
     finally:
         report["elapsed_seconds"] = time.monotonic() - started
         write_report(output, report)
-    print(f"[run_model] Total cost: {float(loss):.12g}", flush=True)
-    print(f"[run_model] Scores: {output / 'evaluation.json'}", flush=True)
+    print(f"[run_model] Simulation complete. Report: {output / 'evaluation.json'}", flush=True)
     return report
 
 
