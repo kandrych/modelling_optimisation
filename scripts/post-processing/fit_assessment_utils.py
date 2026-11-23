@@ -262,48 +262,42 @@ def _show_saved(ax, folder, pattern, title):
 
 
 def plot_fit_page(row, folder, sed_points=None, role=''):
-    """Compact page: SED residuals, all four INT residual panels, PDI and ALMA.
+    """Model page: SED fit, PDI, four interferometric panels, then ALMA.
 
     Raster diagnostic panels retain their original axes and normalization. Their
     individual file paths are shown separately in the notebook for larger views.
     """
     import matplotlib.pyplot as plt
-    fig, axes = plt.subplots(5, 2, figsize=(16, 25), constrained_layout=True)
-    if sed_points is not None and not sed_points.empty:
-        ax = axes[0, 0]
-        ax.scatter(sed_points.wavelength_um, sed_points.residual_sigma, s=18, color='#86376e')
-        ax.axhline(0, color='black', lw=1)
-        ax.set(xscale='log', xlabel='Wavelength [µm]', ylabel='(data − model) / σ',
-               title='SED residuals; saved E(B−V), verified χ²')
-        ax.grid(alpha=.2)
-    else:
-        axes[0, 0].text(.5, .5, 'Verified SED residuals unavailable\nSee SED audit and original saved SED plot.',
-                       ha='center', va='center', transform=axes[0, 0].transAxes)
-        axes[0, 0].set_axis_off()
-    instruments = [('PIONIER', '1.65'), ('GRAVITY', '2.2'), ('MATISSE L', '3.5'), ('MATISSE N', '10.0')]
-    for ax, (instrument, wave) in zip([axes[0, 1], *axes[1], axes[2, 0]], instruments):
-        _show_saved(ax, folder, f'figures/visibilities_{instrument} {wave}.png',
-                    f'{instrument}: visibility and (model − data) / σ')
-    _show_saved(axes[2, 1], folder, 'figures/alma_comparison.png',
-                'ALMA: data, model, residual / background RMS, radial profile')
-    _show_saved(axes[3, 0], folder, 'figures/pdi_constraints_v.png',
-                'PDI V: amplitude, radial shape and quadrants')
-    _show_saved(axes[3, 1], folder, 'figures/pdi_constraints_i.png',
-                'PDI I: amplitude, radial shape and quadrants')
-    _show_saved(axes[4, 0], folder, 'figures/pdi_constraints_h.png',
-                'PDI H: amplitude, radial shape and quadrants')
+    fig = plt.figure(figsize=(16, 25), constrained_layout=True)
+    grid = fig.add_gridspec(5, 2)
+    sed_ax = fig.add_subplot(grid[0, 0])
+    # Read left to right: SED, PDI V/I/H, four instruments, full-width ALMA.
+    pdi_axes = [fig.add_subplot(grid[r, c]) for r, c in [(0, 1), (1, 0), (1, 1)]]
+    int_axes = [fig.add_subplot(grid[r, c]) for r in (2, 3) for c in range(2)]
+    alma_ax = fig.add_subplot(grid[4, :])
     if sed_points is not None and not sed_points.empty:
         ordered = sed_points.sort_values('wavelength_um')
-        axes[4, 1].errorbar(ordered.wavelength_um, ordered.observed,
-                           yerr=ordered.uncertainty, fmt='.', color='#2369a1', label='Observation')
-        axes[4, 1].scatter(ordered.wavelength_um, ordered.model, s=20, marker='x', color='#bb365d', label='Model at data wavelengths')
-        axes[4, 1].set(xscale='log', yscale='log', xlabel='Wavelength [µm]',
-                       ylabel='λ Fλ [erg/s/cm²]', title='SED flux and saved reddening')
-        axes[4, 1].legend(fontsize=8)
+        sed_ax.errorbar(ordered.wavelength_um, ordered.observed,
+                       yerr=ordered.uncertainty, fmt='.', color='#2369a1', label='Observation')
+        sed_ax.scatter(ordered.wavelength_um, ordered.model, s=20, marker='x',
+                       color='#bb365d', label='Model at data wavelengths')
+        sed_ax.set(xscale='log', yscale='log', xlabel='Wavelength [µm]',
+                   ylabel='λ Fλ [erg/s/cm²]', title='SED fit and saved reddening')
+        sed_ax.legend(fontsize=8)
     else:
-        _show_saved(axes[4, 1], folder, 'SED_Akke_model1_MCFOST.png', 'Original saved SED plot')
+        _show_saved(sed_ax, folder, 'SED_Akke_model1_MCFOST.png', 'Original saved SED fit')
+    instruments = [('PIONIER', '1.65'), ('GRAVITY', '2.2'), ('MATISSE L', '3.5'), ('MATISSE N', '10.0')]
+    for ax, (instrument, wave) in zip(int_axes, instruments):
+        _show_saved(ax, folder, f'figures/visibilities_{instrument} {wave}.png',
+                    f'{instrument}: visibility and (model − data) / σ')
+    _show_saved(alma_ax, folder, 'figures/alma_comparison.png',
+                'ALMA: data, model, residual / background RMS, radial profile')
+    for ax, band in zip(pdi_axes, ['V', 'I', 'H']):
+        _show_saved(ax, folder, f'figures/pdi_constraints_{band.lower()}.png',
+                    f'PDI {band}: amplitude, radial shape and quadrants')
     fig.suptitle(f'{row.model_id} — {role}\n{row.history}', fontsize=13)
     return fig
+
 
 
 def diagnostic_paths(folder):

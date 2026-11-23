@@ -1,4 +1,4 @@
-"""Descriptive Gibbs weights on saved View-A evaluations, not posterior inference.
+"""Equal or descriptive Gibbs weights on View-A evaluations, not posterior inference.
 
 The base measure gives every evaluation equal mass, including repeats. Nothing
 here corrects the adaptive SMAC sampling density or changes an original score.
@@ -66,16 +66,8 @@ def group_parameter_references(references, groups=None):
     return result
 
 
-def score_weighted_pool(pool, objective, groups, half_weight_fractions=(.1, .25, .5),
-                        absolute_half_weight_deltas=None):
-    """Return per-evaluation weights and temperature diagnostics for one pool.
-
-    A score increase delta halves the weight: T = delta / log(2). Absolute
-    deltas, if supplied, replace fractional deltas for this entire call. Relative
-    deltas are fraction * abs(best), never percentiles of the sampled scores.
-    A zero best requires explicit positive absolute deltas; no fallback scale
-    is invented. There is no top-N cut, repeat aggregation or prior correction.
-    """
+def _validated_pool_scores(pool, objective, groups):
+    """Validate identity and compatibility once for both weighting interfaces."""
     if pool.empty or pool.score_pool_key.nunique(dropna=False) != 1:
         raise ValueError('Supply one nonempty compatible score pool.')
     if pool.score_pool_key.isna().any() or not pool.evaluation_id.is_unique:
@@ -87,6 +79,48 @@ def score_weighted_pool(pool, objective, groups, half_weight_fractions=(.1, .25,
     scores = score_matrix(pool, {objective: groups})[objective].to_numpy(float)
     if not np.isfinite(scores).all():
         raise ValueError('The summed objective must be finite.')
+    return scores
+
+
+def equal_weight_pool(pool, objective, groups):
+    """Equal weight per retained evaluation; repeated evaluations stay separate."""
+    scores = _validated_pool_scores(pool, objective, groups)
+    best = float(scores.min())
+    metadata_columns = [c for c in ('evaluation_id', 'parameter_hash', 'history',
+        'physical_pool_key', 'score_pool_key') if c in pool]
+    rows = pool[metadata_columns].copy().reset_index(drop=True)
+    rows = rows.assign(objective=objective, setting='equal', label='Equal weights',
+        objective_score=scores, log_relative_weight=0., log_weight=-np.log(len(pool)),
+        weight=1. / len(pool))
+    configuration_mass = rows.groupby('parameter_hash').weight.sum()
+    diagnostics = pd.DataFrame([dict(objective=objective,
+        score_pool_key=pool.score_pool_key.iloc[0], setting='equal', label='Equal weights',
+        weighting='equal', best_score=best,
+        base_measure='equal_per_evaluation_including_repeats', n_evaluations=len(pool),
+        n_configurations=pool.parameter_hash.nunique(), n_histories=pool.history.nunique(),
+        n_zero_weights=0, max_evaluation_weight=1. / len(pool),
+        evaluation_weight_ess=float(len(pool)),
+        configuration_weight_ess=float(1. / np.sum(configuration_mass.to_numpy()**2)))])
+    return rows, diagnostics
+
+
+def score_weighted_pool(pool, objective, groups, half_weight_fractions=(.1, .25, .5),
+                        absolute_half_weight_deltas=None, weighting='exponential'):
+    """Return per-evaluation weights and temperature diagnostics for one pool.
+
+    weighting='equal' gives each retained evaluation weight 1/N, including
+    repeats; no temperature is used and a zero best score is valid.
+    In exponential mode, a score increase delta halves the weight: T = delta / log(2). Absolute
+    deltas, if supplied, replace fractional deltas for this entire call. Relative
+    deltas are fraction * abs(best), never percentiles of the sampled scores.
+    A zero best requires explicit positive absolute deltas; no fallback scale
+    is invented. There is no top-N cut, repeat aggregation or prior correction.
+    """
+    if weighting == 'equal':
+        return equal_weight_pool(pool, objective, groups)
+    if weighting != 'exponential':
+        raise ValueError('Use equal or exponential weighting.')
+    scores = _validated_pool_scores(pool, objective, groups)
     best = float(scores.min())
     absolute = absolute_half_weight_deltas is not None
     values = np.asarray(absolute_half_weight_deltas if absolute else half_weight_fractions,
@@ -179,6 +213,9 @@ def plot_score_weighted_pool(pool, weights, diagnostics, references,
         diagnostics = diagnostics.loc[diagnostics.setting.eq(reference_setting)]
         if len(diagnostics) != 1:
             raise ValueError('Reference style requires one existing weighting setting.')
+    def chain_label(row):
+        return row.label if row.setting == 'equal' else f'{row.label}; T={row.temperature:.4g}'
+
     frame = pool.set_index('evaluation_id', drop=False)
     numeric, categorical, coverage = {}, {}, []
     for name, ref in references.items():
@@ -199,7 +236,7 @@ def plot_score_weighted_pool(pool, weights, diagnostics, references,
                 if values.nunique() > 1:
                     complete &= values.notna()
     labels = {name: parameter_label(name) + (' (log10)' if references[name]['kind'] == 'log10'
-                                          else ' (saved units)') for name in numeric}
+                                          else '') for name in numeric}
     if style == 'reference':
         # ChainConsumer embeds these labels inside mathematical summary titles.
         # Keep the entire label in one math block, including log coordinates.
@@ -268,7 +305,7 @@ def plot_score_weighted_pool(pool, weights, diagnostics, references,
                     summary_area=.68)
             # ChainConsumer 1.3's point locator requires positional integer labels.
             # Evaluation IDs remain in the exported weights and coverage tables.
-            consumer.add_chain(Chain(samples=samples.reset_index(drop=True), name=f'{row.label}; T={row.temperature:.4g}',
+            consumer.add_chain(Chain(samples=samples.reset_index(drop=True), name=chain_label(row),
                 multimodal=True, statistics=SummaryStatistic.HDI,
                 weight_column='weight', color='k' if style == 'reference' else colours(i % 10),
                 bins=bins, smooth=smooth,
@@ -287,7 +324,12 @@ def plot_score_weighted_pool(pool, weights, diagnostics, references,
                     retained_weight=mass, omitted_weight=max(0., 1.-mass),
                     n_valid=int(available.sum()), status='category_bar' if mass else 'no_category_weight'))
     selection_caption = ''
-    if 'selection_fraction' in diagnostics:
+    if 'selection_relative_allowance' in diagnostics:
+        selection = diagnostics.iloc[0]
+        selection_caption = (f'Cost allowance +{selection.selection_relative_allowance:.0%} |best|: '
+            f'{int(selection.n_evaluations)}/{int(selection.n_before_selection)} evaluations; '
+            f'score ≤ {selection.selection_cutoff:.5g} (cutoff ties included)')
+    elif 'selection_fraction' in diagnostics:
         selection = diagnostics.iloc[0]
         selection_caption = (f'Best {selection.selection_fraction:.0%}: '
             f'{int(selection.n_evaluations)}/{int(selection.n_before_selection)} evaluations; '
@@ -324,13 +366,13 @@ def plot_score_weighted_pool(pool, weights, diagnostics, references,
         if style == 'reference':
             row = diagnostics.iloc[0]
             density_label = 'smoothed pool weight' if smooth else 'pool weight'
-            title += f'{row.label}; T={row.temperature:.4g}'
+            title += chain_label(row)
             title += (f'; contours: {percentages} of {density_label}' if len(numeric) > 1
                       else f'; marginal: {density_label}')
             reference_caption = 'Star/dashes' if len(numeric) > 1 else 'Dashed line'
             fig.text(.5, .025,
                 f'{reference_caption}: best displayed model. Marginals: 68% highest-density bands of plotted weight.\n'
-                'Saved parameter units (log10 where labelled). Adaptive SMAC pool; not calibrated uncertainty.',
+                'Log10 where labelled. Adaptive SMAC pool; not calibrated uncertainty.',
                 ha='center', va='bottom', fontsize=9)
             if len(numeric) == 1:
                 fig.axes[0].set_position((.12, .22, .83, .48))
@@ -342,7 +384,7 @@ def plot_score_weighted_pool(pool, weights, diagnostics, references,
                              (.89, .17, .016, .68)]
                 for ax, position in zip(fig.axes, positions):
                     ax.set_position(position)
-            chain = consumer.get_chain(f'{row.label}; T={row.temperature:.4g}')
+            chain = consumer.get_chain(chain_label(row))
             summaries = consumer.analysis.get_summary(chains=[chain], columns=list(numeric))[chain.name]
             for name, summary in summaries.items():
                 bands = summary if isinstance(summary, list) else [summary]
@@ -354,8 +396,8 @@ def plot_score_weighted_pool(pool, weights, diagnostics, references,
                         summary_statistic='hdi', band_index=band_index, n_bands=len(bands),
                         summary_mass=.68, summary_mass_scope='all_bands_together'))
         else:
-            title += (f'Score-weighted available evaluations; contours: {percentages} of plotted weight\n'
-                f'{n_shown}/{len(diagnostics)} temperatures shown; adaptive SMAC pool; repeats retained; '
+            title += (f'Available evaluations; contours: {percentages} of plotted weight\n'
+                f'{n_shown}/{len(diagnostics)} weight settings shown; adaptive SMAC pool; repeats retained; '
                 'not calibrated uncertainty')
         fig.suptitle(title, fontsize=10)
         if style != 'reference':
@@ -371,14 +413,14 @@ def plot_score_weighted_pool(pool, weights, diagnostics, references,
                 selected = cat_table.loc[cat_table.parameter.eq(name) & cat_table.setting.eq(row.setting)]
                 y = selected.set_index('category').weight.reindex(categories).to_numpy()
                 ax.bar(np.arange(len(categories))-.4+width*(i+.5), y, width=width,
-                       label=f'{row.label}; T={row.temperature:.4g}', color=colours(i % 10))
+                       label=chain_label(row), color=colours(i % 10))
             ax.set_xticks(range(len(categories)), categories)
             ax.set(xlabel=parameter_label(name), ylabel='Normalised available-model weight', ylim=(0, 1))
             ax.legend(fontsize=8)
         fig.suptitle(f'View A — {diagnostics.objective.iloc[0]} | pool {diagnostics.score_pool_key.iloc[0][:12]}\n'
                      + (parameter_group + '\n' if parameter_group else '')
-                     + 'Categorical parameters: score-weighted evaluations; repeats retained'
-                     + ('\n' + selection_caption if 'selection_fraction' in diagnostics else ''))
+                     + 'Categorical parameters: ' + ('equal-weight' if diagnostics.setting.eq('equal').all() else 'score-weighted') + ' evaluations; repeats retained'
+                     + ('\n' + selection_caption if selection_caption else ''))
         fig.tight_layout(rect=(0, 0, 1, .92))
         figures['categories'] = fig
         coverage.extend(category_rows)
@@ -387,3 +429,19 @@ def plot_score_weighted_pool(pool, weights, diagnostics, references,
                                           plot_style=style, histogram_smooth=smooth,
                                           parameter_group=parameter_group)
     return figures, report
+
+
+def plot_equal_weight_pool(pool, weights, diagnostics, references,
+                           contour_masses=(.68, .95), bins=20, smooth=0,
+                           min_ess=20, color_scale='auto', parameter_group=None,
+                           complete_references=None):
+    """Plot one equal-weight corner using the shared rendering implementation."""
+    if (len(diagnostics) != 1 or not diagnostics.setting.eq('equal').all()
+            or len(weights) != len(pool) or not len(pool)
+            or not weights.setting.eq('equal').all()
+            or not np.allclose(weights.weight, 1. / len(pool))):
+        raise ValueError('Equal-weight corners require one equal-weight sample.')
+    return plot_score_weighted_pool(pool, weights, diagnostics, references,
+        contour_masses, bins, smooth, min_ess, style='reference', reference_setting='equal',
+        color_scale=color_scale, parameter_group=parameter_group,
+        complete_references=complete_references)

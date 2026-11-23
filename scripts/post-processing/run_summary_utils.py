@@ -17,6 +17,7 @@ import pandas as pd
 from scipy.stats import kendalltau
 
 from parameter_labels import parameter_label
+from consolidate_runhistories import prefer_consolidated_histories
 
 SCORE_COLUMNS = {
     "SED": "score_sed", "PIONIER": "score_pionier", "GRAVITY": "score_gravity",
@@ -41,6 +42,27 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
 
 
+def scoring_digest(value):
+    """Hash scoring metadata with floats rounded to 12 significant digits.
+
+    This removes machine-precision noise in recorded observed profiles while
+    preserving meaningful scoring differences. Normalisation is only for the
+    compatibility key: raw metadata, observations, scores and exact parameter
+    fingerprints remain unchanged. Significant digits preserve small values
+    instead of rounding them to zero using a fixed decimal-place cutoff.
+    """
+    def normalise(item):
+        if isinstance(item, dict):
+            return {key: normalise(part) for key, part in item.items()}
+        if isinstance(item, (list, tuple)):
+            return [normalise(part) for part in item]
+        if isinstance(item, (float, np.floating)) and math.isfinite(item):
+            return float(f"{item:.12g}") if item else 0.0
+        return item
+
+    return digest(normalise(value))
+
+
 def read_json(path):
     return json.loads(Path(path).read_text())
 
@@ -50,17 +72,25 @@ def file_hash(path):
     return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
 
 
-def discover_histories(folders):
+def discover_histories(folders, exclude_folders=()):
     """Accept labelled parents, run folders, seed folders, or runhistory.json files.
 
     Bounded globs avoid walking the very large trials/ trees. Overlapping inputs
     are deduplicated by resolved history path; the first label wins.
+    Explicit excluded paths skip that folder and all its descendants.
     """
     if not isinstance(folders, dict):
         folders = {str(Path(p).expanduser()): p for p in folders}
+    excluded_paths = [Path(p).expanduser().resolve() for p in exclude_folders]
+    def is_excluded(path):
+        resolved = path.resolve()
+        return any(resolved == folder or folder in resolved.parents for folder in excluded_paths)
+
     found, seen = [], set()
     for label, location in folders.items():
         root = Path(location).expanduser().resolve()
+        if is_excluded(root):
+            continue
         if not root.exists():
             raise FileNotFoundError(root)
         candidates = [root] if root.name == "runhistory.json" else []
@@ -73,7 +103,7 @@ def discover_histories(folders):
             while queue:
                 directory, depth = queue.pop()
                 resolved = directory.resolve()
-                if resolved in visited:
+                if resolved in visited or is_excluded(resolved):
                     continue
                 visited.add(resolved)
                 if (directory / "runhistory.json").is_file():
@@ -88,7 +118,7 @@ def discover_histories(folders):
                                  and child.is_dir())
         for path in sorted(set(candidates)):
             path = path.resolve()
-            if path in seen:
+            if path in seen or is_excluded(path) or path.parent.name.startswith("."):
                 continue
             if path.parent.parent.name != "optimization":
                 raise ValueError(f"Expected RUN/optimization/SEED/runhistory.json: {path}")
@@ -101,8 +131,9 @@ def discover_histories(folders):
             run = str(label) if relative == "." else f"{label}/{relative}"
             found.append({"path": path, "run_root": run_root, "run": run,
                           "history": f"{run} [seed {path.parent.name}]"})
+    found = prefer_consolidated_histories(found, is_excluded)
     if not found:
-        raise FileNotFoundError("No RUN/optimization/SEED/runhistory.json found in the selected folders.")
+        raise FileNotFoundError("No RUN/optimization/SEED/runhistory.json found in the selected folders after exclusions.")
     return found
 
 
@@ -226,13 +257,16 @@ def scoring_fingerprint(info):
     return parts
 
 
-def load_runs(folders, penalty_limit=1e90):
+def load_runs(folders, penalty_limit=1e90, exclude_folders=()):
     """Return flat evaluations, inventory, raw records and ConfigSpace definitions."""
     rows, inventory, records, spaces = [], [], {}, {}
-    for entry in discover_histories(folders):
+    for entry in discover_histories(folders, exclude_folders=exclude_folders):
         path, root, history = entry["path"], entry["run_root"], entry["history"]
         raw = path.read_bytes()
         payload = json.loads(raw)
+        consolidation = entry.get("consolidation")
+        if consolidation and len(consolidation["rows"]) != len(payload.get("data", [])):
+            raise ValueError(f"Consolidation provenance does not match trial rows: {path}")
         if any(not isinstance(r, dict) for r in payload.get("data", [])):
             raise ValueError(f"Unsupported legacy runhistory layout: {path}. Expected dictionary trial rows.")
         scenario_path = path.parent / "scenario.json"
@@ -259,8 +293,8 @@ def load_runs(folders, penalty_limit=1e90):
         if (root / "simulation.para").exists():
             photons = [line.strip() for line in (root / "simulation.para").read_text().splitlines() if "nbr_photons_" in line]
         inventory.append({"history": history, "run": entry["run"], "run_root": str(root),
-                          "history_path": str(path), "optimizer_seed": scenario.get("seed", path.parent.name),
-                          "configured_max_budget": declared_max, "requested_trials": scenario.get("n_trials"),
+                          "history_path": str(path), "optimizer_seed": "merged" if consolidation else scenario.get("seed", path.parent.name),
+                          "configured_max_budget": declared_max, "requested_trials": None if consolidation else scenario.get("n_trials"),
                           "recorded_trials": len(payload.get("data", [])), "configspace_hash": physical_hash,
                           "template_hash": template_hash, "history_sha256": hashlib.sha256(raw).hexdigest(),
                           "launch_requests_correction": "--correct-unresolved-polarimetry" in launch,
@@ -293,7 +327,7 @@ def load_runs(folders, penalty_limit=1e90):
                    "time_seconds": number(trial.get("time")), "endtime": number(trial.get("endtime")),
                    "record_index": index, "parameter_hash": digest(cfg),
                    **audit_cost(info, cost),
-                   "comparison_key": digest({"space": physical_hash, "template": template_hash, "scoring": scoring}),
+                   "comparison_key": scoring_digest({"space": physical_hash, "template": template_hash, "scoring": scoring}),
                    "known_physical_metadata": physical_hash != "unknown" and template_hash != "unknown",
                    "sed_ebminv": number(info.get("sed", {}).get("ebminv")), **terms}
             for band in "VIH":
@@ -304,7 +338,8 @@ def load_runs(folders, penalty_limit=1e90):
             row.update({"param__" + k: v for k, v in cfg.items()})
             rows.append(row)
             records[evaluation] = {"trial": trial, "info": info, "cfg": cfg, "run_root": root,
-                                   "history_path": path, "scoring_metadata": scoring}
+                                   "history_path": path, "scoring_metadata": scoring,
+                                   "sources": consolidation["rows"][index]["sources"] if consolidation else []}
     frame = pd.DataFrame(rows)
     if frame.empty:
         raise ValueError("Histories were found but contain no trials.")
@@ -722,7 +757,23 @@ def resolve_model_files(row, records):
     record = records[row.evaluation_id]
     cfg, root = record["cfg"], record["run_root"]
     matches = []
-    for folder in sorted((root / "trials").glob(f"config_{int(row.config_id)}_budget_{row.budget:.2f}*")):
+    # Imported trials retain their original folder even when SMAC renumbers IDs.
+    # Prefer that explicit provenance; infer paths only for missing/moved folders.
+    # An existing recorded folder that fails validation must not be substituted.
+    folders = set()
+    recorded_folder = record["info"].get("trial_dir")
+    if recorded_folder:
+        folder = Path(recorded_folder)
+        folder = folder if folder.is_absolute() else root / folder
+        if folder.is_dir():
+            folders.add(folder)
+    if not folders:
+        sources = record.get("sources") or [dict(config_id=row.config_id, history_path=record["history_path"])]
+        for source in sources:
+            source_root = Path(source["history_path"]).parent.parent.parent
+            folders.update((source_root / "trials").glob(
+                f"config_{int(source['config_id'])}_budget_{row.budget:.2f}*"))
+    for folder in sorted({folder.resolve() for folder in folders}):
         path = folder / "config_used.json"
         if not path.exists():
             continue
@@ -748,6 +799,17 @@ def plot_costs(best):
     import matplotlib.pyplot as plt
     if best.empty:
         return None
+    # Order by observation coverage, counting instruments/bands as INT/PDI groups.
+    # Use saved scores rather than folder names to identify the scored groups.
+    groups = [["score_sed"], INTERFEROMETRY, PDI, ["score_alma"]]
+    coverage = [tuple(row[columns].notna().any() for columns in groups)
+                for _, row in best.iterrows()]
+    order = sorted(range(len(best)), key=lambda i: (
+        sum(coverage[i]), tuple(not present for present in coverage[i]),
+        str(best.iloc[i].history)))
+    best = best.iloc[order]
+    labels = (best["run"] if "run" in best else
+              best.history.str.replace(r" \[seed [^\]]+\]$", "", regex=True))
     fig, ax = plt.subplots(figsize=(13, max(4, .55*len(best))))
     left = np.zeros(len(best))
     colors = plt.get_cmap("tab10").colors
@@ -757,7 +819,7 @@ def plot_costs(best):
         left += values
     for i, total in enumerate(best.cost):
         ax.annotate(f"{total:.2f}", (left[i], i), xytext=(4, 0), textcoords="offset points", va="center", fontsize=8)
-    ax.set_yticks(np.arange(len(best)), best.history, fontsize=8)
+    ax.set_yticks(np.arange(len(best)), labels, fontsize=8)
     ax.invert_yaxis()
     ax.set_xlim(0, max(left.max(), 1)*1.14)
     ax.set_xlabel("Recorded composite objective; missing groups are unscored")

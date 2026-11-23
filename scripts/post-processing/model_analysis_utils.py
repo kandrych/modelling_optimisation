@@ -15,19 +15,27 @@ from scipy.cluster.hierarchy import linkage, fcluster
 from scipy.spatial.distance import squareform
 from scipy.stats import wasserstein_distance
 
-from observation_convergence_utils import parameter_values, parameter_metrics
-from run_summary_utils import INTERFEROMETRY, PDI, digest
+from observation_convergence_utils import parameter_values, parameter_metrics, plot_restriction
+from run_summary_utils import INTERFEROMETRY, PDI, digest, scoring_digest
 from parameter_labels import parameter_label
 
 GROUPS = {'SED': ['score_sed'], 'INT': INTERFEROMETRY,
           'PDI': PDI, 'ALMA': ['score_alma']}
+# Components are separate selection objectives, not extra terms in All or INT.
+INTERFEROMETRY_COMPONENTS = {
+    'PIONIER': ['score_pionier'], 'GRAVITY': ['score_gravity'],
+    'MATISSE L': ['score_matisse_l'], 'MATISSE N': ['score_matisse_n'],
+}
+SCORE_GROUPS = {**GROUPS, **INTERFEROMETRY_COMPONENTS}
 
 
-def objective_design():
+def objective_design(interferometry_components=()):
     """SED-anchored full factorial plus single groups and full-minus-SED.
 
     Labels denote rescoring experiments, not historical execution sequences.
     INT mode and PDI bands are taken from the selected compatible pool.
+    Requested instrument components add standalone selections; combined
+    objectives retain their original terms and weights.
     """
     result = {'SED': ['SED']}
     for size in range(1, 4):
@@ -36,6 +44,10 @@ def objective_design():
     result['All'] = result.pop('SED+INT+PDI+ALMA')
     result.update({name: [name] for name in ['INT', 'PDI', 'ALMA']})
     result['INT+PDI+ALMA'] = ['INT', 'PDI', 'ALMA']
+    for component in interferometry_components:
+        if component not in INTERFEROMETRY_COMPONENTS:
+            raise ValueError(f'Unknown interferometric component: {component}')
+        result[component] = [component]
     return result
 
 
@@ -43,7 +55,7 @@ def score_matrix(pool, objectives):
     """Sum each unique included term once; reject missing/nonfinite scores."""
     scores = pd.DataFrame(index=pool.index)
     for label, groups in objectives.items():
-        columns = list(dict.fromkeys(c for group in groups for c in GROUPS[group]))
+        columns = list(dict.fromkeys(c for group in groups for c in SCORE_GROUPS[group]))
         if not np.isfinite(pool[columns].to_numpy(float)).all():
             raise ValueError(f'{label}: requested score vector is incomplete/nonfinite.')
         scores[label] = pool[columns].sum(axis=1, min_count=len(columns))
@@ -228,6 +240,48 @@ def alternative_families(pool, scores, references, allowance=.1,
     return pd.concat(members, ignore_index=True), pd.DataFrame(summaries)
 
 
+def family_representatives(pool, scores, references, allowance=.5, distance=.2,
+                           absolute_allowance=0., max_models=2000):
+    """Cluster a compatible objective pool and select one minimum per family.
+
+    Constant coordinates do not dilute distances. Exact ties use evaluation ID
+    order and remain listed in the summary. Never subsample the family search.
+    """
+    if not np.isfinite(distance) or distance <= 0:
+        raise ValueError('Family distance must be finite and positive.')
+    if not isinstance(max_models, (int, np.integer)) or max_models < 1:
+        raise ValueError('max_models must be a positive integer.')
+    keep, cutoff = competitive_mask(scores, 'allowance', allowance, absolute_allowance)
+    selected = pool.loc[keep].copy()
+    if len(selected) > max_models:
+        raise ValueError(f'Family search selects {len(selected)} models, exceeding '
+                         f'max_models={max_models}. Reduce allowance or raise the limit; '
+                         'clustering requires quadratic memory.')
+    for name, ref in references.items():
+        if len(parameter_values(selected, name, ref)) != len(selected):
+            raise ValueError(f'{name}: missing/invalid family distance coordinate.')
+    varied = {name: ref for name, ref in references.items()
+              if selected['param__' + name].nunique() > 1}
+    if varied:
+        members, summary = alternative_families(pool, scores, varied, allowance,
+                                                absolute_allowance, (distance,))
+    else:
+        members = selected.assign(objective_score=scores.loc[keep],
+            score_excess=scores.loc[keep]-scores.min(), distance_to_best=0.,
+            distance_cut=distance, family=1)
+        best = scores.loc[keep].min()
+        summary = pd.DataFrame([dict(distance_cut=distance, family=1, n=len(members),
+            best_score=best, best_ids=json.dumps(sorted(members.loc[
+                members.objective_score.eq(best), 'evaluation_id'].tolist())),
+            histories=' | '.join(sorted(members.history.unique())),
+            largest_distance_to_best=0., cutoff=cutoff)])
+    summary['evaluation_id'] = summary.best_ids.map(lambda value: sorted(json.loads(value))[0])
+    summary['tied_minima'] = summary.best_ids.map(lambda value: len(json.loads(value)))
+    summary['distance_parameters'] = json.dumps(list(varied))
+    summary = summary.sort_values(['best_score', 'evaluation_id']).reset_index(drop=True)
+    return members, summary
+
+
 def pareto_mask(group_scores):
     """Exact nondominated candidates: lower is better in every score group."""
     array = np.asarray(group_scores, float)
@@ -259,29 +313,6 @@ def empirical_profiles(pool, scores, references, bins_minimum=10):
     return pd.DataFrame(rows)
 
 
-def bootstrap_history_effects(effects, histories, repetitions=1000, seed=42):
-    """Bootstrap the mean effect over verified comparable independent runs.
-
-    Caller must explicitly certify history membership. Uses history-level effects,
-    not trial resampling. Intervals concern between-run repeatability conditional
-    on this design, NOT physical parameter confidence intervals.
-    """
-    if len(set(histories)) < 5:
-        raise ValueError('At least five verified independent comparable histories required.')
-    data = effects[effects.scope.isin(histories) & effects.supported]
-    rng = np.random.default_rng(seed)
-    rows = []
-    keys = ['before', 'after', 'added', 'parameter', 'mode', 'level']
-    for labels, group in data.groupby(keys):
-        if group.scope.nunique() != len(set(histories)):
-            continue
-        values = group.set_index('scope').loc[sorted(set(histories)), 'shift'].to_numpy()
-        means = rng.choice(values, (repetitions, len(values)), replace=True).mean(axis=1)
-        rows.append(dict(zip(keys, labels), n_histories=len(values), mean_shift=values.mean(),
-                         bootstrap_q025=np.quantile(means,.025), bootstrap_q975=np.quantile(means,.975)))
-    return pd.DataFrame(rows)
-
-
 def plot_heatmap(table, title, label, cmap='viridis'):
     import matplotlib.pyplot as plt
     fig, ax = plt.subplots(figsize=(max(8, .9*len(table.columns)), max(4, .35*len(table))))
@@ -292,6 +323,21 @@ def plot_heatmap(table, title, label, cmap='viridis'):
     fig.colorbar(image, ax=ax, label=label)
     fig.tight_layout()
     return fig
+
+
+
+def independent_parameters(pool, definitions, varied_only=True):
+    """Recorded independent parameters; optionally retain unsampled dimensions.
+
+    Exclude fixed values and string references that tie one parameter to another.
+    Preserve column order so existing plot pagination remains stable.
+    """
+    return [column[7:] for column in pool
+        if column.startswith('param__') and column[7:] in definitions
+        and definitions[column[7:]].get('type') != 'constant'
+        and (not varied_only or pool[column].nunique(dropna=True) > 1)
+        and not pool[column].dropna().map(
+            lambda value: isinstance(value, str) and 'param__' + value in pool).any()]
 
 
 def eligible_pool_candidates(evaluations, inventory, records):
@@ -319,23 +365,111 @@ def eligible_pool_candidates(evaluations, inventory, records):
     return data
 
 
+
+def combined_parameter_definitions(histories, configspaces):
+    """Union numeric search bounds while preserving types, constants and ties.
+
+    Defaults affect search initialization, not the meaning of saved values.
+    Other definition fields and all conditions/forbiddens must agree. Return
+    source definitions for changed parameters so the union remains auditable.
+    """
+    histories = sorted(set(histories))
+    if not histories:
+        raise ValueError('No histories selected.')
+    spaces = [configspaces[history] for history in histories]
+    definitions = [{item['name']: item for item in space['hyperparameters']}
+                   for space in spaces]
+    first = definitions[0]
+    for history, space, current in zip(histories, spaces, definitions):
+        if set(current) != set(first):
+            raise ValueError(f'Cannot combine different parameter names: {history}')
+        for field in ('conditions', 'forbiddens'):
+            if space.get(field, []) != spaces[0].get(field, []):
+                raise ValueError(f'Cannot combine different {field}: {history}')
+    merged, audit = {}, []
+    for name, definition in first.items():
+        items = [current[name] for current in definitions]
+        numeric = definition.get('type') in {'uniform_float', 'uniform_int'}
+        allowed = {'default_value'} | ({'lower', 'upper'} if numeric else set())
+        signatures = [{k: v for k, v in item.items() if k not in allowed} for item in items]
+        if any(signature != signatures[0] for signature in signatures[1:]):
+            raise ValueError(f'Cannot combine incompatible definitions for {name}; '
+                             'only uniform numeric bounds and defaults may differ.')
+        merged[name] = dict(definition)
+        if numeric:
+            merged[name]['lower'] = min(item['lower'] for item in items)
+            merged[name]['upper'] = max(item['upper'] for item in items)
+        if any(item != items[0] for item in items[1:]):
+            # A merged analysis range has no single optimiser default.
+            merged[name].pop('default_value', None)
+            for history, item in zip(histories, items):
+                audit.append(dict(history=history, parameter=name,
+                    lower=item.get('lower'), upper=item.get('upper'),
+                    default_value=item.get('default_value'),
+                    recorded_definition=json.dumps(item, sort_keys=True)))
+    return merged, pd.DataFrame(audit, columns=['history', 'parameter', 'lower',
+        'upper', 'default_value', 'recorded_definition'])
+
+
+def select_physical_pools(candidates, inventory, records, configspaces, pool_id=None):
+    """Explicitly combine selected search spaces with matching physical setups.
+
+    None keeps the largest strict pool; a string keeps one; a list combines
+    selected pools after validation. Original strict identities are retained.
+    Observable-specific scoring checks still happen in available_score_pools.
+    """
+    if candidates.empty:
+        raise ValueError('No eligible physical pools.')
+    counts = candidates.groupby('physical_pool').size()
+    requested = ([counts.idxmax()] if pool_id is None else
+                 [pool_id] if isinstance(pool_id, str) else list(pool_id))
+    requested = list(dict.fromkeys(requested))
+    if not requested or set(requested) - set(counts.index):
+        raise ValueError('POOL_ID must name one or more labels in physical_pool_inventory.')
+    data = candidates.loc[candidates.physical_pool.isin(requested)].copy().reset_index(drop=True)
+    histories = inventory.set_index('history')
+    if data.physical_pool_key.nunique() > 1:
+        metadata = histories.loc[data.history.unique()]
+        for field in ('template_hash', 'photon_settings'):
+            if metadata[field].isna().any() or metadata[field].isin(['', 'unknown']).any() or metadata[field].nunique() != 1:
+                raise ValueError(f'Cannot combine pools with different or unknown {field}.')
+        numerical = {digest(records[eid]['scoring_metadata']['numerical_fidelity'])
+                     for eid in data.evaluation_id}
+        if len(numerical) != 1:
+            raise ValueError('Cannot combine pools with different numerical fidelity.')
+    definitions, audit = combined_parameter_definitions(data.history, configspaces)
+    data['source_physical_pool'] = data.physical_pool
+    data['source_physical_pool_key'] = data.physical_pool_key
+    keys = sorted(data.physical_pool_key.unique())
+    if len(keys) > 1:
+        data['physical_pool_key'] = digest({'combined_search_space_pools': keys})
+        data['physical_pool'] = 'Combined: ' + ', '.join(sorted(requested))
+    return data, definitions, audit
+
+
 def available_score_pools(candidates, records, groups):
     """Partition finite-score candidates by metadata relevant to these groups.
 
     The caller supplies one physical/numerical pool. Unneeded observable
     descriptors are ignored, but relevant unknown descriptors stay explicit.
+    Scoring floats use 12 significant digits for compatibility keys only, so
+    machine-precision differences in recorded profiles do not split pools.
     This is recorded compatibility evidence, not proof of historical identity.
     """
     if candidates.physical_pool_key.nunique() > 1:
         raise ValueError('Select one physical/numerical pool first.')
-    columns = list(dict.fromkeys(c for group in groups for c in GROUPS[group]))
+    columns = list(dict.fromkeys(c for group in groups for c in SCORE_GROUPS[group]))
     valid = np.isfinite(candidates.reindex(columns=columns).to_numpy(float)).all(axis=1)
     data = candidates.loc[valid].copy()
+    instruments = [column.removeprefix('score_') for column in columns
+                   if column in INTERFEROMETRY]
     def key(row):
         meta = records[row.evaluation_id]['scoring_metadata']
         relevant = {'physical_pool_key': row.physical_pool_key}
-        if 'INT' in groups:
-            relevant['interferometry'] = meta['interferometry']
+        if instruments:
+            # A component selection needs compatibility only for that instrument.
+            relevant['interferometry'] = (meta['interferometry'] if 'INT' in groups else
+                {name: meta['interferometry'].get(name) for name in instruments})
             relevant['interferometry_products'] = sorted(
                 product for product in meta['products'] if product.startswith('vis2_'))
         if 'PDI' in groups:
@@ -343,7 +477,7 @@ def available_score_pools(candidates, records, groups):
         if 'ALMA' in groups:
             relevant['alma_observed'] = meta['alma_observed']
         # The existing loader records no additional SED-specific data fingerprint.
-        return digest(relevant)
+        return scoring_digest(relevant)
     data['score_pool_key'] = [key(row) for row in data.itertuples()]
     return {key: rows for key, rows in data.groupby('score_pool_key', sort=True)}
 
@@ -387,6 +521,112 @@ def analyse_pool_views(candidates, records, objectives, definitions, references,
                     tables[name].append(table.assign(**meta))
     return {name: pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
             for name, parts in tables.items()}
+
+
+def objective_winner_roles(winners, objectives=None):
+    """One deterministic exemplar per available-objective/pool minimum.
+
+    Use the audited View-A winners, not native costs or allowance selections.
+    Preserve every tied evaluation ID; repeated roles are kept so the caller
+    can display one page per unique evaluation without losing its objectives.
+    """
+    columns = ['objective', 'score_pool_key', 'evaluation_id', 'objective_score',
+               'tied_minima', 'tied_ids', 'role']
+    if winners.empty:
+        return pd.DataFrame(columns=columns)
+    data = winners.loc[winners.view.eq('available_per_objective')].copy()
+    if objectives is not None:
+        data = data.loc[data.selected_by.isin(objectives)]
+    rows = []
+    for (objective, key), group in data.groupby(['selected_by', 'score_pool_key'], sort=False):
+        group = group.sort_values('evaluation_id').drop_duplicates('evaluation_id')
+        if group.objective_score.nunique(dropna=False) != 1 or not np.isfinite(group.objective_score).all():
+            raise ValueError('Expected finite tied minima from the View-A winner table.')
+        chosen = group.iloc[0]
+        rows.append(dict(objective=objective, score_pool_key=key,
+            evaluation_id=chosen.evaluation_id, objective_score=chosen.objective_score,
+            tied_minima=len(group), tied_ids=json.dumps(group.evaluation_id.tolist()),
+            role=f'{objective} minimum / pool {key[:8]}'))
+    return pd.DataFrame(rows, columns=columns)
+
+
+def plot_observable_ranges(metrics, parameters, objectives, mode='allowance',
+                           value=.5, panels_per_page=4):
+    """Compare available-objective ranges in shared parameter panels.
+
+    Each range retains its own objective/pool selection. Incompatible score
+    pools are labelled separately, never merged or averaged. Returned rows
+    preserve full pool keys and the mapping to compact axis labels.
+    """
+    if panels_per_page < 1:
+        raise ValueError('panels_per_page must be positive.')
+    if metrics.empty:
+        return [], pd.DataFrame()
+    objectives = list(dict.fromkeys(objectives))
+    data = metrics.loc[
+        metrics.view.eq('available_per_objective') & metrics.scope.eq('pooled')
+        & metrics['mode'].eq(mode) & np.isclose(metrics.level, value)
+        & metrics.objective.isin(objectives) & metrics.parameter.isin(parameters)
+    ].copy()
+    if data.empty:
+        return [], data
+    if data.duplicated(['objective', 'score_pool_key', 'parameter']).any():
+        raise ValueError('Expected one range per objective, score pool and parameter.')
+    positions, labels = {}, {}
+    for objective in objectives:
+        keys = sorted(data.loc[data.objective.eq(objective), 'score_pool_key'].unique())
+        for index, key in enumerate(keys, 1):
+            pair = (objective, key)
+            positions[pair] = len(positions)
+            labels[pair] = (objective if len(keys) == 1 else f'{objective} / pool {index}')
+    pairs = list(zip(data.objective, data.score_pool_key))
+    data['step'] = [positions[pair] for pair in pairs]
+    data['subset'] = [labels[pair] for pair in pairs]
+    data = data.sort_values(['step', 'parameter'])
+    names = [name for name in parameters if name in set(data.parameter)]
+    figures = []
+    for first in range(0, len(names), panels_per_page):
+        page_names = names[first:first + panels_per_page]
+        fig = plot_restriction(data, page_names, mode, value, ncols=2)
+        fig.set_size_inches(17, 5 * math.ceil(len(page_names) / 2))
+        # Keep objective/pool positions consistent, including missing parameter rows.
+        for ax, parameter in zip(fig.axes, page_names):
+            rows = data.loc[data.parameter.eq(parameter)]
+            best_x, best_y = [], []
+            for row in rows.itertuples():
+                saved = getattr(row, 'best_parameter_values', None)
+                if not isinstance(saved, str):
+                    continue
+                best_values = json.loads(saved)
+                if row.kind == 'categorical':
+                    fractions = json.loads(row.category_fractions)
+                    for category in dict.fromkeys(str(v) for v in best_values):
+                        if category in fractions:
+                            best_x.append(row.step)
+                            best_y.append(fractions[category])
+                            ax.annotate(category, (row.step, fractions[category]),
+                                        xytext=(6, 6), textcoords='offset points', fontsize=8)
+                else:
+                    for best in pd.to_numeric(pd.Series(best_values, dtype=object), errors='coerce'):
+                        if np.isfinite(best) and (row.kind != 'log10' or best > 0):
+                            best_x.append(row.step)
+                            best_y.append(best)
+            if best_x:
+                ax.scatter(best_x, best_y, marker='*', s=150, color='#e66101',
+                           edgecolors='black', linewidths=.6, zorder=5,
+                           label='Best score (all ties)')
+                ax.legend(fontsize=7)
+            ax.set_xticks(list(positions.values()), list(labels.values()), rotation=45, ha='right')
+            ax.set_xlim(-.6, len(positions) - .4)
+            ax.tick_params(axis='x', labelsize=8)
+            ax.grid(axis='y', alpha=.2)
+        fig.suptitle(f'Observable selections together | {mode}={value:g} | '
+                     f'page {len(figures) + 1}/{math.ceil(len(names) / panels_per_page)}\n'
+                     'Each range uses its own available objective/pool candidates; '
+                     'sampled ranges, not confidence intervals')
+        fig.tight_layout(rect=(0, 0, 1, .94))
+        figures.append(fig)
+    return figures, data
 
 
 def plot_available_pool_costs(pool, objective, groups, references,

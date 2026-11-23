@@ -200,12 +200,11 @@ def restriction_analysis(pool, definitions, sequence, parameters, allowances, fr
     return pd.DataFrame(rows),pd.DataFrame(selections),pd.DataFrame(contrasts)
 
 
-def plot_restriction(metrics, parameters, mode='allowance', value=0.1):
+def plot_restriction(metrics, parameters, mode='allowance', value=0.1, ncols=3):
     import matplotlib.pyplot as plt
     data=metrics[(metrics['mode']==mode) & np.isclose(metrics.level,value)]
     names=[n for n in parameters if n in data.parameter.values]
     if not names: return None
-    ncols = 3
     nrows = math.ceil(len(names) / ncols)
     fig, axes = plt.subplots(
         nrows, ncols,
