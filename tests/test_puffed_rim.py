@@ -9,7 +9,10 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import numpy as np
+
 import SMAC3
+from lib import obriy_polarimetry as pdi
 
 
 class TrialConfig(dict):
@@ -35,6 +38,33 @@ class PuffedRimTests(unittest.TestCase):
                   "silicate.lnk 1\n", "1\n", "0.1 1000 3.5 100\n",
                   "#Star properties\n", "1\n", "6000 1 1 0 0 0 T\n", "star.fits\n", "0 0\n"]
         (self.root / "simulation.para").write_text("".join(lines))
+
+    def test_integer_categories_survive_parameter_and_status_writes(self):
+        from ConfigSpace import Categorical, ConfigurationSpace
+        from lib.obriy_trial_timeout import write_trial_status
+
+        space = ConfigurationSpace(seed=42)
+        space.add(Categorical("n_lambda", [30, 50, 100, 200, 300, 500]))
+        seen = set()
+        for index in range(100):
+            cfg = dict(space.sample_configuration())
+            self.assertIsInstance(cfg["n_lambda"], np.integer)
+            output = self.root / "trials" / str(index)
+            with redirect_stdout(io.StringIO()):
+                parameter_path = SMAC3.obm.write_mcfost_paramfile(
+                    cfg, self.fidelity, output)
+            saved = json.loads((output / "config_used.json").read_text())
+            self.assertEqual(saved["cfg"], cfg)
+            self.assertIs(type(saved["cfg"]["n_lambda"]), int)
+            parameters = SMAC3.obm.ParaFile(str(parameter_path))
+            self.assertEqual(int(parameters.params["n_lambda"]), cfg["n_lambda"])
+            write_trial_status(output, {"configuration": cfg, "cost": None})
+            status = json.loads((output / "trial_status.json").read_text())
+            self.assertEqual(status["configuration"], cfg)
+            seen.add(int(cfg["n_lambda"]))
+            if len(seen) == 6:
+                break
+        self.assertEqual(seen, {30, 50, 100, 200, 300, 500})
 
     def write_final_parameters(self, incumbent):
         # Exercise the actual final-input call in main(), without optimisation.
@@ -95,6 +125,54 @@ class PuffedRimTests(unittest.TestCase):
         self.assertNotIn("puffed_r_rim", recorded)
         self.assertEqual(commands, [{"logfile": "mcfost_temp.log"},
                                    {"options": ["-disk_struct"], "logfile": "mcfost_base_struct.log"}])
+
+    def test_pdi_scores_use_template_pa_and_written_overrides(self):
+        template = SMAC3.obm.ParaFile(str(self.root / 'simulation.para'))
+        template.set_param('disk_pa', 37.)
+        template.save(self.root / 'simulation.para')
+
+        # Asymmetric images make the quadrant loss sensitive to the chosen PA.
+        y, x = np.indices((64, 64), dtype=float)
+        phi = np.arctan2(y - 31.5, x - 31.5) + np.pi / 2
+        intensity = np.ones_like(x)
+        observed_qphi = .1 * (1 + .5 * np.cos(phi))
+        observed_uphi = .01 * np.sin(phi)
+        model_qphi = .12 * (1 + .4 * np.cos(phi + .8))
+        model_uphi = .02 * np.cos(phi)
+        observation = dict(I=intensity, Q_phi=observed_qphi, U_phi=observed_uphi)
+        model = dict(img_tot=intensity, q_phi=model_qphi,
+                     img_q=-model_qphi*np.cos(2*phi) + model_uphi*np.sin(2*phi),
+                     img_u=-model_qphi*np.sin(2*phi) - model_uphi*np.cos(2*phi),
+                     pixel_scale_mas=3.6)
+        fidelity = dict(stage='pdi', products=['pdi_V', 'pdi_I', 'pdi_H'])
+        data = {product: dict(pol_images=observation, psf=intensity)
+                for product in fidelity['products']}
+        args = SimpleNamespace(plot_intermediate=False, correct_unresolved_polarimetry=False)
+
+        for cfg, expected_pa in (({}, 37.), ({'disk_pa': 61.}, 61.), ({'disk_pa': 0.}, 0.)):
+            with self.subTest(cfg=cfg), redirect_stdout(io.StringIO()):
+                workdir = self.root / f'model_pa_{expected_pa}'
+                SMAC3.obm.write_mcfost_paramfile(cfg, fidelity, workdir)
+                (workdir / 'data_th').mkdir()
+                (workdir / 'data_th/sed_rt.fits.gz').touch()
+                expected = pdi.compare_pdi_constraints(
+                    observation, model, 3.6, disk_pa_deg=expected_pa)
+                with patch.object(pdi, 'polarimetric_analysis',
+                                  return_value={'mcfost_convolved': model}):
+                    loss, info = SMAC3.obm.load_and_score_outputs(
+                        fidelity, workdir, data, args, cfg)
+                self.assertAlmostEqual(loss, 3 * expected['loss'])
+                for band in ('V', 'I', 'H'):
+                    constraints = info['pdi'][band]['constraints']
+                    self.assertEqual(constraints['disk_pa_deg'], expected_pa)
+                    np.testing.assert_allclose(constraints['observed']['quadrants'],
+                                               expected['observed']['quadrants'])
+                    np.testing.assert_allclose(constraints['model']['quadrants'],
+                                               expected['model']['quadrants'])
+                if expected_pa != 0:
+                    wrong_angle = pdi.compare_pdi_constraints(
+                        observation, model, 3.6, disk_pa_deg=0.)
+                    self.assertNotAlmostEqual(loss, 3 * wrong_angle['loss'])
 
     def test_missing_offset_is_rejected_in_both_paths_before_simulation(self):
         config = TrialConfig(zone_1_Rin=7.0)

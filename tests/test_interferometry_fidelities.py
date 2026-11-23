@@ -86,6 +86,7 @@ class InterferometryFidelityTests(unittest.TestCase):
                 for stage in settings["stages"]:
                     for background in (None, 2.2):
                         obi = SimpleNamespace(
+                            load_image_flux_normalization=Mock(return_value={"source": "image_integrated_flux", "reference_flux_jy": 10.}),
                             monochromatic_chi=Mock(return_value=(2., 1., -1., 3)),
                             chromatic_chi=Mock(return_value=(2., 1., -1., 3)),
                             monochromatic_chi_with_background=Mock(return_value=(2., 1., -1., 3, 0.1)))
@@ -130,6 +131,66 @@ class InterferometryFidelityTests(unittest.TestCase):
         self.assertIs(score.call_args.args[0], data)
         self.assertIs(plot.call_args.args[0], data)
         self.assertIs(plot.call_args.args[1], model)
+
+    def test_no_sed_products_use_supplied_or_default_reddening(self):
+        for mode in MODES:
+            for background in (None, 2.2):
+                for ebv in (None, 0., 0.3):
+                    with self.subTest(mode=mode, background=background, ebv=ebv), \
+                            tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()):
+                        work = Path(directory)
+                        data = {"interferometry": load_interferometry_data("demo_ozstar", [mode], fake_reader)}
+                        obi = SimpleNamespace(
+                            load_image_flux_normalization=Mock(return_value={"source": "image_integrated_flux", "reference_flux_jy": 10.}),
+                            monochromatic_chi=Mock(return_value=(2., 1., -1., 3)),
+                            chromatic_chi=Mock(return_value=(2., 1., -1., 3)),
+                            monochromatic_chi_with_background=Mock(return_value=(2., 1., -1., 3, 0.1)))
+                        sed_fit = Mock(side_effect=AssertionError("Unexpected SED fit"))
+                        sed_reader = Mock()
+                        scorer = extract("lib/obriy_mcfost.py", "load_and_score_outputs", dict(
+                            obi=obi, obs=SimpleNamespace(chi2_SED_with_reddening=sed_fit),
+                            distroi=SimpleNamespace(read_sed_mcfost=sed_reader)))
+                        args = SimpleNamespace(plot_intermediate=False,
+                                               overresolved_flux_fit_for_interferometry=background)
+                        if ebv is not None:
+                            args.ebv = ebv
+                        fidelity = {"stage": "interferometry", "products": [mode]}
+                        loss, info = scorer(fidelity, work, data, args, {})
+                        self.assertEqual(loss, 4.)
+                        self.assertNotIn("sed", info)
+                        expected_ebv = 0. if ebv is None else ebv
+                        self.assertEqual(info["reddening"], {
+                            "ebv": expected_ebv, "source": "defaulted" if ebv is None else "supplied"})
+                        sed_fit.assert_not_called()
+                        sed_reader.assert_not_called()
+                        self.assertEqual(info["interferometry_normalization"],
+                                         obi.load_image_flux_normalization.return_value)
+                        method = (obi.chromatic_chi if mode == "vis2_chromatic" else
+                                  obi.monochromatic_chi_with_background if background else obi.monochromatic_chi)
+                        self.assertEqual(len(method.call_args_list[-4:]), 4)
+                        for method in (obi.monochromatic_chi, obi.chromatic_chi,
+                                       obi.monochromatic_chi_with_background):
+                            for call in method.call_args_list:
+                                self.assertEqual(call.kwargs["ebminv"], expected_ebv)
+                                self.assertIs(call.kwargs["image_normalization"],
+                                              obi.load_image_flux_normalization.return_value)
+
+    def test_monochromatic_wrapper_reads_sed_for_secondary_without_background(self):
+        images, model_sed, observations, model = object(), object(), object(), object()
+        sed_reader = Mock(return_value=model_sed)
+        secondary = Mock(return_value=model)
+        score = Mock(return_value=(2., 1., -1., 3))
+        function = extract("lib/obriy_interferometry.py", "monochromatic_chi", dict(
+            Path=Path,
+            distroi=SimpleNamespace(read_image_list=Mock(return_value=images),
+                                    read_sed_mcfost=sed_reader),
+            calc_observables_with_secondary=secondary, oi_container_chi2=score))
+        result = function("trial", "data_1.65", observations, ebminv=0.3)
+        sed_reader.assert_called_once_with(str(Path("trial/data_th/sed_rt.fits.gz")))
+        secondary.assert_called_once_with(observations, images, model_sed,
+                                          ebminv=0.3, reddening_law=None, image_normalization=None)
+        score.assert_called_once_with(observations, model, vistype="vis2")
+        self.assertEqual(result, (2., 1., -1., 3))
 
 
 if __name__ == "__main__":

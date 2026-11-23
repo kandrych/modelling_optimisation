@@ -211,10 +211,14 @@ class ObservationValidationTests(unittest.TestCase):
             image, expected_noise, center_xy=(31.5, 31.5))
         data['noise_level_alma'] = expected_noise
         data['aperture_radius_mas'] = expected_aperture
+        data['prepared_observation'] = alma.prepare_alma_observation(
+            image, header, 10., center_xy=(31.5, 31.5),
+            aperture_radius_mas=expected_aperture)
         model = .9 * image
         expected = alma.compare_alma_images(
             image, model, header, 10., center_xy=(31.5, 31.5),
-            aperture_radius_mas=expected_aperture, noise_rms_jybeam=expected_noise)
+            aperture_radius_mas=expected_aperture, noise_rms_jybeam=expected_noise,
+            calculate_profiles=False)
         compare = alma.compare_alma_images
 
         with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()), \
@@ -222,15 +226,17 @@ class ObservationValidationTests(unittest.TestCase):
                 patch.object(alma, 'convolve_alma_to_jybeam', return_value=(model, 10.)), \
                 patch.object(alma, 'align_alma_to_observation', return_value=(model, {'observed_center_xy': (31.5, 31.5)})), \
                 patch.object(alma, 'alma_snr_aperture_radius', side_effect=AssertionError('Aperture recalculated during scoring')), \
+                patch.object(alma, 'prepare_alma_observation', side_effect=AssertionError('Observation recalculated during scoring')), \
                 patch.object(alma, 'compare_alma_images', wraps=compare) as comparison:
             work = Path(directory)
-            (work / 'data_th').mkdir()
-            (work / 'data_th/sed_rt.fits.gz').touch()
+            # ALMA products do not require a synthetic SED file.
             loss, info = mcfost.load_and_score_outputs(
                 {'stage': 'alma', 'products': ['alma']}, work, {'alma': data},
                 SimpleNamespace(plot_intermediate=False), {})
             self.assertEqual(list(work.rglob('*.png')), [])
         self.assertIsNone(comparison.call_args.kwargs['save_path'])
+        self.assertFalse(comparison.call_args.kwargs['calculate_profiles'])
+        self.assertIs(comparison.call_args.kwargs['prepared_observation'], data['prepared_observation'])
         self.assertEqual(comparison.call_args.kwargs['noise_rms_jybeam'], expected_noise)
         self.assertEqual(comparison.call_args.kwargs['aperture_radius_mas'], expected_aperture)
         self.assertEqual(loss, expected['residual_energy_loss'])
@@ -264,6 +270,7 @@ class ObservationValidationTests(unittest.TestCase):
                                      compute_grid=pdi.compute_grid)
         alma_module = SimpleNamespace(Loadimage_alma=Mock(side_effect=OSError('missing ALMA')),
                                      alma_image_spec=alma.alma_image_spec,
+                                     prepare_alma_observation=Mock(wraps=alma.prepare_alma_observation),
                                      alma_snr_aperture_radius=Mock(wraps=alma.alma_snr_aperture_radius))
         reader = Mock(side_effect=OSError('missing interferometry'))
         namespace = dict(Path=Path, np=np, obs=obs, obp=polarimetry, oba=alma_module,
@@ -315,6 +322,8 @@ class ObservationValidationTests(unittest.TestCase):
             self.assertEqual(data['alma']['noise_level_alma'], noise)
             self.assertEqual(data['alma']['aperture_radius_mas'], expected_aperture)
             self.assertEqual(alma_module.alma_snr_aperture_radius.call_count, 1)
+            self.assertEqual(alma_module.prepare_alma_observation.call_count, 1)
+            self.assertEqual(data['alma']['prepared_observation']['aperture_radius_mas'], expected_aperture)
             polarimetry.profiles.assert_not_called()
 
 

@@ -7,7 +7,7 @@ import pandas as pd
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts/post-processing'))
 from model_analysis_utils import (score_matrix,objective_design,addition_design,
     competitive_mask,distribution_effect,mixed_distance,alternative_families,
-    pareto_mask,bootstrap_history_effects)
+    pareto_mask,INTERFEROMETRY_COMPONENTS)
 from run_summary_utils import SUBSETS
 
 
@@ -31,6 +31,27 @@ class ModelAnalysisTests(unittest.TestCase):
         pd.testing.assert_frame_equal(pool,original)
         pool.loc[0,'score_alma']=np.nan
         with self.assertRaises(ValueError):score_matrix(pool,{'all':['SED','ALMA']})
+
+    def test_instrument_objectives_have_independent_scores_and_selections(self):
+        pool = self.pool()
+        for i, columns in enumerate(INTERFEROMETRY_COMPONENTS.values()):
+            pool[columns[0]] = np.roll([1., 10., 20., 30.], i)
+        original = pool.copy(deep=True)
+        baseline = score_matrix(pool, objective_design())
+        design = objective_design(interferometry_components=INTERFEROMETRY_COMPONENTS)
+        scores = score_matrix(pool, design)
+        pd.testing.assert_frame_equal(scores[baseline.columns], baseline)
+        self.assertEqual(set(design) - set(objective_design()), set(INTERFEROMETRY_COMPONENTS))
+        for i, (name, columns) in enumerate(INTERFEROMETRY_COMPONENTS.items()):
+            np.testing.assert_array_equal(scores[name], pool[columns[0]])
+            selected, _ = competitive_mask(scores[name], 'allowance', .5)
+            self.assertEqual(pool.loc[selected, 'evaluation_id'].tolist(), [list('abcd')[i]])
+        # Even explicit overlap must never double-count an instrument.
+        overlap = score_matrix(pool, {'overlap': ['INT', 'PIONIER']})
+        np.testing.assert_array_equal(overlap.overlap, scores.INT)
+        pd.testing.assert_frame_equal(pool, original)
+        with self.assertRaisesRegex(ValueError, 'Unknown interferometric component'):
+            objective_design(interferometry_components=['typo'])
 
     def test_selection_ties_zero_and_negative_optimum(self):
         mask,cut=competitive_mask(pd.Series([1.,1.,2.,3.]),'fraction',.25)
@@ -71,7 +92,5 @@ class ModelAnalysisTests(unittest.TestCase):
         np.testing.assert_array_equal(pareto_mask([[1,3],[2,2],[3,1],[2,3],[1,3]]),
                                       [True,True,True,False,True])
 
-    def test_no_bootstrap_with_two_histories(self):
-        with self.assertRaises(ValueError):bootstrap_history_effects(pd.DataFrame(),['h1','h2'])
 
 if __name__=='__main__':unittest.main()

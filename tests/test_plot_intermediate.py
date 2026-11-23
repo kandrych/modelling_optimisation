@@ -63,6 +63,7 @@ class PlotIntermediateTests(unittest.TestCase):
         prepared = pdi.prepare_pdi_observation(observations, 3.6, grid)
         with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()), \
                 patch.object(pdi, 'polarimetric_analysis', return_value=results) as analysis, \
+                patch.object(mcfost, 'ParaFile', return_value=SimpleNamespace(params={'disk_pa': '0.'})), \
                 patch.object(pdi, 'plot_pdi_constraints') as comparison_plot, \
                 patch.object(pdi, 'plot_differential_quadrants_slides') as quadrant_plot, \
                 patch.object(pdi, 'plot_pdi_azimuthal_comparison', wraps=pdi.plot_pdi_azimuthal_comparison) as azimuthal_plot, \
@@ -72,8 +73,7 @@ class PlotIntermediateTests(unittest.TestCase):
                 patch.object(mcfost, 'plot_mcfost_disk_structure'), \
                 patch.object(mcfost, 'plot_mcfost_density_temperature_cuts'):
             work = Path(directory)
-            (work / 'data_th').mkdir()
-            (work / 'data_th/sed_rt.fits.gz').touch()
+            # PDI products do not require a synthetic SED file.
             for band, corrected in ((band, corrected) for band in ('I', 'V', 'H')
                                     for corrected in (False, True)):
                 scores = []
@@ -159,8 +159,9 @@ class PlotIntermediateTests(unittest.TestCase):
             fits.PrimaryHDU(images['I'], header).writeto(work / 'data_0.82/RT.fits.gz')
             loaded = (None, header, images['I'], images['Q'], images['U'],
                       images['I'], images['I'], images['I'], images['I'], images['I'])
-            for mode in ('synthetic', 'file'):
+            for mode in ('synthetic', 'file', 'none'):
                 outputs = []
+                scores = {False: [], True: []}
                 for corrected, enabled in ((c, p) for c in (False, True) for p in (False, True)):
                     with self.subTest(mode=mode, corrected=corrected, plot=enabled), \
                             patch.object(pdi, 'load_mcfost_images_1wave', return_value=loaded), \
@@ -174,10 +175,20 @@ class PlotIntermediateTests(unittest.TestCase):
                             psf_array=np.ones((3, 3)), psf_cut=None, plot=enabled,
                             correct_unresolved=corrected,
                             extra_title='', fig_dir=str(work) + '/')
-                        self.assertEqual(convolution.call_args.kwargs['plot'], enabled)
+                        if mode == 'none':
+                            convolution.assert_not_called()
+                            for key in ('img_tot', 'img_q', 'img_u', 'q_phi', 'u_phi', 'pi'):
+                                np.testing.assert_array_equal(result['mcfost_convolved'][key],
+                                                              result['mcfost_rescaled'][key])
+                            self.assertIsNone(result['mcfost_convolved']['pi_deconvolved'])
+                            self.assertIsNone(result['mcfost_convolved']['q_phi_deconvolved'])
+                        else:
+                            self.assertEqual(convolution.call_args.kwargs['plot'], enabled)
+                        self.assertEqual(result['mcfost_convolved']['convolution_mode'], mode)
                         self.assertEqual(image_plot.called, enabled)
+                        self.assertTrue(all(call.args[0] is not None for call in image_plot.call_args_list))
                         self.assertEqual(correction.call_count, int(corrected or enabled) + int(enabled))
-                        self.assertEqual(deconvolution.call_count, 3 if enabled else 0)
+                        self.assertEqual(deconvolution.call_count, 3 if enabled and mode != 'none' else 0)
                         self.assertEqual('mcfost_not_convolved_unresolved_corrected' in result, enabled)
                         self.assertEqual('mcfost_convolved_unresolved_corrected' in result, corrected or enabled)
                         self.assertNotIn('diagnostic_plot_errors', result)
@@ -190,9 +201,36 @@ class PlotIntermediateTests(unittest.TestCase):
                             np.testing.assert_array_equal(actual['img_q'], expected_q)
                             np.testing.assert_array_equal(actual['img_u'], expected_u)
                         outputs.append(result['mcfost_convolved'])
+                        scored_key = ('mcfost_convolved_unresolved_corrected' if corrected
+                                      else 'mcfost_convolved')
+                        scores[corrected].append(pdi.compare_pdi_constraints(
+                            images, result[scored_key], 3.6))
+                        if not corrected and not enabled:
+                            # Existing notebook keywords remain accepted, with no image changes.
+                            with self.assertWarnsRegex(FutureWarning, 'no longer uses'):
+                                legacy = pdi.polarimetric_analysis(
+                                    str(work), .82, camera='zimpol', convolution_mode=mode,
+                                    psf_array=np.ones((3, 3)), psf_cut=None,
+                                    plot=False, correct_unresolved=False,
+                                    background_annulus_mas=(20, 30), radial_limit_mas=10.,
+                                    deprojection=(45., 37.), azimuthal_r_in_mas=5.,
+                                    azimuthal_r_out_mas=10., azimuthal_nbins=3, theta0=1.)
+                            for key in ('img_tot', 'img_q', 'img_u', 'q_phi'):
+                                np.testing.assert_array_equal(legacy['mcfost_convolved'][key],
+                                                              result['mcfost_convolved'][key])
                 for output in outputs[1:]:
                     for key in ('img_tot', 'img_q', 'img_u', 'q_phi'):
                         np.testing.assert_array_equal(outputs[0][key], output[key])
+                for corrected in (False, True):
+                    self.assertEqual(scores[corrected][0], scores[corrected][1])
+
+    def test_invalid_pdi_options_fail_before_reading_model_files(self):
+        with patch.object(pdi.fits, 'open') as reader:
+            with self.assertRaisesRegex(ValueError, 'convolution_mode must be'):
+                pdi.polarimetric_analysis('/missing/model', .82, convolution_mode='typo')
+            with self.assertRaisesRegex(TypeError, 'radial_limt_mas'):
+                pdi.polarimetric_analysis('/missing/model', .82, radial_limt_mas=500.)
+            reader.assert_not_called()
 
     def test_unused_correction_failures_do_not_reject_uncorrected_results(self):
         images = self.pdi_images()

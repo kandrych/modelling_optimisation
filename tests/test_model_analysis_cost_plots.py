@@ -8,8 +8,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts/post-processing'))
-from model_analysis_utils import plot_available_pool_costs
+from model_analysis_utils import plot_available_pool_costs, INTERFEROMETRY_COMPONENTS
 from observation_convergence_utils import parameter_reference
+from score_weighted_pool import score_weighted_pool
 
 class CostPlotTests(unittest.TestCase):
     def test_thresholds_categories_missing_and_pagination(self):
@@ -28,6 +29,26 @@ class CostPlotTests(unittest.TestCase):
         self.assertEqual(coverage.n_missing_or_invalid.tolist(),[1,0])
         for fig in figs:fig.canvas.draw();plt.close(fig)
         pd.testing.assert_frame_equal(pool,original)
+
+    def test_component_cost_plots_and_weights_use_only_component_score(self):
+        for name, columns in INTERFEROMETRY_COMPONENTS.items():
+            with self.subTest(component=name):
+                pool = pd.DataFrame({'evaluation_id': list('abc'),
+                    'parameter_hash': list('abc'), 'history': ['h']*3,
+                    'score_pool_key': ['same']*3, columns[0]: [10., 11., 20.],
+                    'param__x': [1., 2., 3.]})
+                refs = {'x': parameter_reference(pool, 'x', {'lower': 1., 'upper': 3.})}
+                figures, counts, _ = plot_available_pool_costs(pool, name, [name], refs)
+                self.assertEqual(counts.cutoff.tolist(), [20., 15., 11.])
+                self.assertEqual(counts.n_selected.tolist(), [3, 2, 2])
+                self.assertTrue(counts.objective.eq(name).all())
+                for figure in figures:
+                    self.assertIn(name, figure._suptitle.get_text())
+                    figure.canvas.draw()
+                    plt.close(figure)
+                weights, _ = score_weighted_pool(pool, name, [name], (.1,))
+                np.testing.assert_array_equal(weights.objective_score, pool[columns[0]])
+                self.assertAlmostEqual(weights.weight.iloc[1] / weights.weight.iloc[0], .5)
 
     def test_zero_and_negative_best(self):
         for costs,cutoffs in [([0,1,2],[0,0,0]),([-10,-5,1],[0,-5,-9])]:

@@ -1,5 +1,7 @@
 """Check scientific weighting invariants and the actual ChainConsumer interface."""
 import importlib.util
+import json
+from unittest.mock import patch
 from pathlib import Path
 import sys
 import unittest
@@ -11,7 +13,8 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts/post-processing'))
-from score_weighted_pool import score_weighted_pool, plot_score_weighted_pool, group_parameter_references
+from score_weighted_pool import (score_weighted_pool, plot_score_weighted_pool,
+    equal_weight_pool, plot_equal_weight_pool, group_parameter_references)
 
 
 class ScoreWeightTests(unittest.TestCase):
@@ -38,6 +41,94 @@ class ScoreWeightTests(unittest.TestCase):
             parameter_hash=[f'p{i}' for i in range(n)], history=['h']*n,
             score_pool_key=['compatible']*n, physical_pool_key=['physical']*n,
             score_alma=scores))
+
+    def test_notebook_corners_select_relative_cost_allowance_per_pool(self):
+        # Execute the actual notebook selection cell with plots disabled. Check
+        # that ties and pool-local minima, not sample ranks, determine membership.
+        from model_analysis_utils import competitive_mask, score_matrix
+        notebook = json.loads((Path(__file__).resolve().parents[1] /
+            'scripts/post-processing/model_analysis.ipynb').read_text())
+        sources = [''.join(cell.get('source', [])) for cell in notebook['cells']]
+        controls = next(source for source in sources if 'CORNER_ENABLED = ' in source)
+        selection = next(source for source in sources if source.startswith('import importlib')
+                         and 'corner_selection_parts' in source)
+        first = self.pool([100., 110., 120., 120., 121., 500.])
+        second = self.pool([10., 12., 13., 14.]).assign(
+            evaluation_id=['f0', 'f1', 'f2', 'f3'], score_pool_key='second')
+        members = pd.concat([first, second], ignore_index=True).assign(comparison='ALMA')
+        original = members.copy(deep=True)
+        context = dict(np=np, pd=pd, figures={}, cost_references={}, pool_views={},
+            view_a_members=members, analysis_objectives={'ALMA': ['ALMA']},
+            competitive_mask=competitive_mask, score_matrix=score_matrix,
+            display=lambda *args: None)
+        exec(controls[controls.index('# View A descriptive'):], context)
+        with patch('importlib.util.find_spec', return_value=None), patch('builtins.print'):
+            exec(selection, context)
+        tables = context['pool_views']
+        membership = tables['score_weighted_membership']
+        self.assertEqual(set(membership.loc[membership.retained, 'evaluation_id']),
+                         {'e0', 'e1', 'e2', 'e3', 'f0', 'f1'})
+        summary = tables['score_weighted_selection'].set_index('score_pool_key')
+        self.assertEqual(summary.loc['compatible', 'cutoff'], 120.)
+        self.assertEqual(summary.loc['second', 'cutoff'], 12.)
+        self.assertEqual(summary.loc['compatible', 'n_selected'], 4)
+        self.assertTrue(summary.selection_mode.eq('relative_allowance').all())
+        self.assertTrue(summary.relative_allowance.eq(.2).all())
+        weights = tables['score_weights'].query(
+            "score_pool_key == 'compatible' and setting == 'equal'")
+        np.testing.assert_allclose(weights.weight, [.25] * 4)
+        self.assertEqual(len(tables['score_weights']), 6)
+        self.assertTrue(tables['score_weight_diagnostics'].selection_relative_allowance.eq(.2).all())
+        self.assertNotIn('score_temperatures', tables)
+        pd.testing.assert_frame_equal(members, original)
+
+    def test_equal_weights_ignore_scores_allow_zero_and_keep_repeats(self):
+        pool = self.pool([0., 1., 1e300]).assign(parameter_hash=['same', 'same', 'other'])
+        original = pool.copy(deep=True)
+        weights, diagnostics = equal_weight_pool(pool, 'ALMA', ['ALMA'])
+        np.testing.assert_allclose(weights.weight, [1/3] * 3)
+        np.testing.assert_allclose(weights.objective_score, pool.score_alma)
+        self.assertEqual(weights.setting.unique().tolist(), ['equal'])
+        self.assertEqual(diagnostics.evaluation_weight_ess.iloc[0], 3.)
+        self.assertAlmostEqual(diagnostics.configuration_weight_ess.iloc[0], 1.8)
+        self.assertNotIn('temperature', diagnostics)
+        pd.testing.assert_frame_equal(pool, original)
+
+    @unittest.skipUnless(importlib.util.find_spec('chainconsumer'), 'Optional plotting dependency missing')
+    def test_equal_weight_plots_have_allowance_caption_and_no_saved_units(self):
+        from matplotlib.text import Text
+        rng = np.random.default_rng(26)
+        pool = self.pool(np.linspace(100., 120., 300))
+        pool['param__x'], pool['param__y'] = rng.normal(size=(2, 300))
+        pool['param__category'] = ['a', 'b', 'b'] * 100
+        weights, diagnostics = equal_weight_pool(pool, 'ALMA', ['ALMA'])
+        diagnostics = diagnostics.assign(selection_relative_allowance=.2,
+            n_before_selection=1000, selection_cutoff=120.)
+        refs = {'x': {'kind': 'linear'}, 'y': {'kind': 'linear'},
+                'category': {'kind': 'categorical', 'categories': ['a', 'b']}}
+        for style in ['equal', 'reference', 'sensitivity']:
+            with self.subTest(style=style):
+                if style == 'equal':
+                    figures, coverage = plot_equal_weight_pool(pool, weights, diagnostics, refs, bins=15, smooth=2)
+                else:
+                    figures, coverage = plot_score_weighted_pool(pool, weights, diagnostics, refs,
+                        style=style, bins=15, smooth=2)
+                numeric = coverage.query("parameter == 'numeric_corner'").iloc[0]
+                self.assertAlmostEqual(numeric.evaluation_weight_ess, 300.)
+                self.assertEqual(set(figures), {'corner', 'categories'})
+                for fig in figures.values():
+                    fig.canvas.draw()
+                    text = ' '.join(item.get_text() for item in fig.findobj(Text))
+                    self.assertNotIn('saved units', text.lower())
+                    self.assertNotIn('Saved parameter units', text)
+                    self.assertNotIn('T=', text)
+                    self.assertIn('Equal weights', text)
+                    self.assertIn('Cost allowance +20%', fig._suptitle.get_text())
+                    self.assertIn('300/1000 evaluations', fig._suptitle.get_text())
+                    plt.close(fig)
+                bars = coverage.query("status == 'category_bar'").set_index('category')
+                self.assertAlmostEqual(bars.loc['a', 'weight'], 1/3)
+                self.assertAlmostEqual(bars.loc['b', 'weight'], 2/3)
 
     def test_half_weight_ratio_normalisation_and_original_unchanged(self):
         pool = self.pool()

@@ -59,6 +59,39 @@ class SummaryTests(unittest.TestCase):
         (run / "simulation.para").write_text("same physical template")
         return run, history
 
+    def test_folder_exclusions_preserve_other_seeds_and_history_labels(self):
+        keep, _ = self.make_run('seed1/keep')
+        skip, _ = self.make_run('seed1/skip')
+        other, history = self.make_run('seed2/skip')
+        folders = {'seed1': self.root / 'seed1', 'seed2': self.root / 'seed2'}
+        baseline = summary.discover_histories(folders)
+        frame, inventory, records, spaces = summary.load_runs(folders, exclude_folders=[skip])
+        expected = {entry['history'] for entry in baseline if entry['run_root'] != skip}
+        self.assertEqual(set(frame.history), expected)
+        self.assertEqual(set(inventory.history), expected)
+        self.assertEqual(set(spaces), expected)
+        self.assertEqual({record['run_root'] for record in records.values()}, {keep, other})
+        # Exclusions also apply below the shortcut for RUN/optimization/*.
+        with self.assertRaisesRegex(FileNotFoundError, 'after exclusions'):
+            summary.discover_histories(folders,
+                exclude_folders=[self.root / 'seed1', history])
+
+    def test_comparison_keys_ignore_profile_roundoff_only(self):
+        first, second = full_info(), full_info()
+        first['pdi']['V']['constraints']['observed']['qphi_profile'] = [0.37574345342467325]
+        second['pdi']['V']['constraints']['observed']['qphi_profile'] = [0.37574345342467314]
+        run, _ = self.make_run(rows=[trial(info=first), trial(info=second)])
+        frame, _, records, _ = summary.load_runs({'test': run})
+        self.assertEqual(frame.comparison_key.nunique(), 1)
+        self.assertEqual(frame.cost.tolist(), [18, 18])
+        recorded = [r['scoring_metadata']['pdi']['V']['observed']['qphi_profile'][0]
+                    for r in records.values()]
+        self.assertEqual(recorded, [0.37574345342467325, 0.37574345342467314])
+        self.assertNotEqual(summary.digest({'x': recorded[0]}),
+                            summary.digest({'x': recorded[1]}))
+        self.assertNotEqual(summary.scoring_digest({'x': 1e-20}),
+                            summary.scoring_digest({'x': 2e-20}))
+
     def test_penalties_and_failures_are_excluded_even_with_success_status(self):
         rows = [trial(), trial(cost=1e99), trial(cost=0.1, info={"failure": {"reason": "killed"}}),
                 trial(cost=float("inf")), trial(status=0)]
