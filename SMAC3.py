@@ -53,6 +53,7 @@ sys.path.append(os.path.abspath(".."))  # parent of current working dir
 
 from lib.obriy_fidelity import load_fidelity_config, map_budget_to_fidelity, fidelity_products
 from lib.obriy_interferometry_data import load_interferometry_data
+from lib.obriy_runhistory import preserve_configuration_id_sequence
 
 import lib.obriy_general as obg
 import lib.obriy_sed as obs
@@ -989,6 +990,7 @@ def main():
         print(f"[main] Whole-trial walltime limit: {args.trial_walltime_limit} s; "
               f"timeout cost: {args.timeout_cost} (None means no fit score).")
     smac = MultiFidelityFacade(**smac_kwargs)
+    preserve_configuration_id_sequence(smac.runhistory)
 
     if args.warmstart is not None:
         warmstart_from_runhistory_json(
